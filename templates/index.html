@@ -1,0 +1,60 @@
+{% extends "layout.html" %}
+
+{% block title %}Attendance records{% endblock %}
+
+{% block main %}
+<div class="list-card">
+  <div class="list-header">
+    <h3 class="mb-0">Attendance List</h3>
+    {% if attendees %}
+      <span class="badge rounded-pill count-badge">{{ attendees|length }}</span>
+    {% endif %}
+  </div>
+
+  <form class="filter-bar" method="get">
+    <div class="filter-field">
+      <label class="form-label mb-0" for="date">Date</label>
+      <input id="date" class="form-control" type="date" name="date" value="{{ date }}">
+    </div>
+    <div class="filter-buttons">
+      <button class="btn" type="submit">Show</button>
+      <a class="btn btn-outline" href="{{ url_for('export_attendance', date=date) }}">Export CSV</a>
+    </div>
+  </form>
+
+  {% if attendees %}
+    <div class="table-responsive">
+      <table class="table table-hover align-middle mb-0">
+        <thead>
+          <tr>
+            <th scope="col" class="text-center">#</th>
+            <th scope="col">Last Name</th>
+            <th scope="col">First Name</th>
+            <th scope="col">Time</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for attendee in attendees %}
+            <tr>
+              <th scope="row" class="text-center">{{ loop.index }}</th>
+              <td>{{ attendee.last_name }}</td>
+              <td>{{ attendee.first_name }}</td>
+              <td>{{ attendee.time }}</td>
+            </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  {% else %}
+    <div class="empty-state">
+      <p class="mb-1"><strong>No one has shown up yet</strong></p>
+      <small>Attendance for this date will appear here once someone is marked present.</small>
+    </div>
+  {% endif %}
+
+  <div class="list-actions">
+    <a class="btn" href="{{ url_for('attendance') }}">Mark Attendance</a>
+    <a class="btn btn-outline" href="{{ url_for('register') }}">Register</a>
+  </div>
+</div>
+{% endblock %}

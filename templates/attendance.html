@@ -1,0 +1,16 @@
+{% extends "layout.html" %}
+
+{% block title %}
+    Mark Attendance
+{% endblock %}
+
+{% block main %}
+        <div>If your name appears, attendance is recorded once for today.</div>
+        <div class="camera">
+        <img src="{{ url_for('video_feed', mode='attendance') }}" height="40%" width="60%"
+         class="webcam attendance" onerror="this.hidden=true; document.getElementById('camera-error').hidden=false;"/>
+        </div>        
+        <p id="camera-error" hidden>The camera could not start. Check that it is connected and available to the computer running AtTenDance.</p>
+        <a class="btn btn-primary" href="{{ url_for('attendance_done') }}">Done</a>
+
+{% endblock %}

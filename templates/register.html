@@ -1,0 +1,60 @@
+{% extends "layout.html" %}
+
+{% block title %}Register{% endblock %}
+
+{% block main %}
+<form class="register-card" action="{{ url_for('register') }}" method="post">
+  <h3 class="form-title">Register a person</h3>
+
+  <div class="register-grid">
+
+    <div class="register-camera">
+      <div class="camera-frame">
+        <img src="{{ url_for('video_feed', mode='register') }}" alt="Live camera preview"
+             class="webcam"
+             onerror="this.hidden=true; document.getElementById('camera-error').hidden=false;">
+        <p id="camera-error" class="camera-error" hidden>
+          The camera could not start. Check that it is connected and available to the computer running AtTenDance.
+        </p>
+      </div>
+
+      <div class="consent-box">
+        <p class="consent-text">
+          With your consent, the app stores a face encoding for recognition. It does not save camera images.
+          An administrator can delete your profile and attendance history.
+        </p>
+        <label class="consent-check" for="consent">
+          <input type="checkbox" id="consent" name="consent" value="yes" required>
+          <span>I consent to face recognition for attendance.</span>
+        </label>
+      </div>
+    </div>
+
+    <div class="register-fields text-start">
+      <div class="mb-3">
+        <label class="form-label" for="l_name">Last name</label>
+        <input class="form-control" id="l_name" name="l_name" type="text"
+               maxlength="80" autocomplete="off" autofocus required>
+      </div>
+
+      <div class="mb-3">
+        <label class="form-label" for="f_name">First name</label>
+        <input class="form-control" id="f_name" name="f_name" type="text"
+               maxlength="80" autocomplete="off" required>
+      </div>
+
+      <div class="mb-3">
+        <label class="form-label" for="contact">Phone number</label>
+        <input class="form-control" id="contact" name="contact" type="tel"
+               inputmode="numeric" pattern="[0-9]+" autocomplete="off" required>
+        <div class="form-text">Digits only.</div>
+      </div>
+
+      <div class="form-actions">
+        <button class="btn" type="submit">Register</button>
+      </div>
+    </div>
+
+  </div>
+</form>
+{% endblock %}
