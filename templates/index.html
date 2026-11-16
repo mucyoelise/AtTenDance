@@ -30,6 +30,7 @@
             <th scope="col" class="text-center">#</th>
             <th scope="col">Last Name</th>
             <th scope="col">First Name</th>
+            <th scope="col">Phone Number</th>
             <th scope="col">Time</th>
           </tr>
         </thead>
@@ -39,6 +40,7 @@
               <th scope="row" class="text-center">{{ loop.index }}</th>
               <td>{{ attendee.last_name }}</td>
               <td>{{ attendee.first_name }}</td>
+              <td>{{ attendee.contact or '—' }}</td>
               <td>{{ attendee.time }}</td>
             </tr>
           {% endfor %}
