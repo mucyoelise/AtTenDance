@@ -95,7 +95,7 @@ def index():
 def admin_home():
     ensure_attendance_index()
     selected = valid_date(request.args.get("date")) or date.today()
-    rows = db.execute("SELECT people.first_name, people.last_name, attendance.time FROM people JOIN attendance ON people.id = attendance.person_id WHERE attendance.date = ? ORDER BY attendance.time", selected.isoformat())
+    rows = db.execute("SELECT people.first_name, people.last_name, people.contact, attendance.time FROM people JOIN attendance ON people.id = attendance.person_id WHERE attendance.date = ? ORDER BY attendance.time", selected.isoformat())
     return render_template("index.html", attendees=rows, date=selected.isoformat())
 
 
@@ -109,12 +109,12 @@ def known():
 @login_required
 def export_attendance():
     selected = valid_date(request.args.get("date")) or date.today()
-    rows = db.execute("SELECT people.first_name, people.last_name, attendance.date, attendance.time FROM people JOIN attendance ON people.id = attendance.person_id WHERE attendance.date = ? ORDER BY attendance.time", selected.isoformat())
+    rows = db.execute("SELECT people.first_name, people.last_name, people.contact, attendance.date, attendance.time FROM people JOIN attendance ON people.id = attendance.person_id WHERE attendance.date = ? ORDER BY attendance.time", selected.isoformat())
     output = io.StringIO()
     writer = csv.writer(output)
-    writer.writerow(["First name", "Last name", "Date", "Time"])
+    writer.writerow(["First name", "Last name", "Phone number", "Date", "Time"])
     for row in rows:
-        writer.writerow([row["first_name"], row["last_name"], row["date"], row["time"]])
+        writer.writerow([row["first_name"], row["last_name"], row["contact"], row["date"], row["time"]])
     return Response(output.getvalue(), mimetype="text/csv", headers={"Content-Disposition": f"attachment; filename=attendance-{selected.isoformat()}.csv"})
 
 
