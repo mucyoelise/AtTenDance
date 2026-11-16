@@ -1,1 +1,12 @@
 .env
+
+# Python bytecode caches
+__pycache__/
+*.py[cod]
+
+# Local database and server-side sessions
+/attendance.db
+/attendance.db-journal
+/attendance.db-wal
+/attendance.db-shm
+/flask_session/
