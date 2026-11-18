@@ -156,7 +156,7 @@ def test_v1_database_moves_encodings_to_their_own_table(tmp_path):
 
     assert backup and os.path.exists(backup)
     conn = sqlite3.connect(path)
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == database.SCHEMA_VERSION
     assert "face_encoding" not in {r[1] for r in conn.execute("PRAGMA table_info(people)")}
     rows = conn.execute("SELECT person_id, encoding FROM face_encodings").fetchall()
     assert len(rows) == 1 and rows[0][0] == 7

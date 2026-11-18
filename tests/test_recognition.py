@@ -93,6 +93,10 @@ def test_display_name():
 
 # ---------------------------------------------------------------- kiosk
 
+def seen(*matches):
+    return [rec.FaceObservation(None, m) for m in matches]
+
+
 def known(pid=1, name="Ana U."):
     return rec.Match("known", pid, name, 0.2)
 
@@ -100,12 +104,12 @@ def known(pid=1, name="Ana U."):
 def test_check_in_needs_consecutive_agreement():
     recorded = []
     kiosk = rec.KioskState(lambda pid: (recorded.append(pid) or "08:15:00", False))
-    assert kiosk.observe([known()], now=1) == ["checking"]
-    assert kiosk.observe([known()], now=2) == ["checking"]
+    assert kiosk.observe(seen(known()), now=1) == ["checking"]
+    assert kiosk.observe(seen(known()), now=2) == ["checking"]
     assert recorded == []
-    assert kiosk.observe([known()], now=3) == ["confirmed"]
+    assert kiosk.observe(seen(known()), now=3) == ["confirmed"]
     assert recorded == [1]
-    kiosk.observe([known()], now=4)
+    kiosk.observe(seen(known()), now=4)
     assert recorded == [1], "staying in view must not record again"
     assert kiosk.status(now=4) == {"state": "confirmed", "id": 1, "name": "Ana U.", "time": "08:15:00", "already": False}
 
@@ -113,29 +117,29 @@ def test_check_in_needs_consecutive_agreement():
 def test_interrupted_streak_starts_over():
     recorded = []
     kiosk = rec.KioskState(lambda pid: (recorded.append(pid) or "08:15:00", False))
-    kiosk.observe([known()], now=1)
-    kiosk.observe([known()], now=2)
-    kiosk.observe([rec.Match("unknown")], now=3)
-    kiosk.observe([known()], now=4)
-    kiosk.observe([known()], now=5)
+    kiosk.observe(seen(known()), now=1)
+    kiosk.observe(seen(known()), now=2)
+    kiosk.observe(seen(rec.Match("unknown")), now=3)
+    kiosk.observe(seen(known()), now=4)
+    kiosk.observe(seen(known()), now=5)
     assert recorded == []
 
 
 def test_uncertain_frames_never_record():
     kiosk = rec.KioskState(lambda pid: pytest.fail("should not record"))
     for t in range(10):
-        kiosk.observe([rec.Match("uncertain", 1, "A", 0.5)], now=t)
+        kiosk.observe(seen(rec.Match("uncertain", 1, "A", 0.5)), now=t)
     assert kiosk.status(now=9) == {"state": "uncertain"}
 
 
 def test_status_states_and_expiry():
     kiosk = rec.KioskState(lambda pid: ("08:00:00", True))
     assert kiosk.status(now=0) == {"state": "idle"}
-    kiosk.observe([rec.Match("unknown")], now=1)
+    kiosk.observe(seen(rec.Match("unknown")), now=1)
     assert kiosk.status(now=1) == {"state": "unknown"}
     assert kiosk.status(now=1 + rec.FACES_STALE_SECONDS + 1) == {"state": "idle"}
     for t in (10, 11, 12):
-        kiosk.observe([known()], now=t)
+        kiosk.observe(seen(known()), now=t)
     assert kiosk.status(now=12)["already"] is True
     later = 12 + rec.CONFIRMATION_SHOW_SECONDS + 1
     assert kiosk.status(now=later) == {"state": "idle"}

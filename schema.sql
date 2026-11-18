@@ -1,4 +1,4 @@
--- AtTenDance schema, version 2 (tracked in PRAGMA user_version).
+-- AtTenDance schema, version 3 (tracked in PRAGMA user_version).
 -- Apply with `flask --app app init-db`. The app also applies it on startup.
 
 CREATE TABLE IF NOT EXISTS people (
@@ -31,3 +31,31 @@ CREATE TABLE IF NOT EXISTS attendance (
     time TEXT NOT NULL,
     UNIQUE (person_id, date)
 );
+
+-- What each person agreed to, and when. Removed with the person.
+CREATE TABLE IF NOT EXISTS consents (
+    id INTEGER PRIMARY KEY,
+    person_id INTEGER NOT NULL REFERENCES people(id) ON DELETE CASCADE,
+    -- Version label and SHA-256 of the exact consent text shown at registration.
+    version TEXT NOT NULL,
+    text_sha256 TEXT NOT NULL,
+    given_at TEXT NOT NULL,
+    recorded_by TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS consents_person ON consents(person_id);
+
+-- Administrative and security events. person_id is deliberately not a
+-- foreign key so the record of a removal outlives the person.
+CREATE TABLE IF NOT EXISTS audit_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    at TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    action TEXT NOT NULL,
+    person_id INTEGER,
+    -- JSON object, never biometric data.
+    details TEXT,
+    ip TEXT
+);
+
+CREATE INDEX IF NOT EXISTS audit_log_at ON audit_log(at);

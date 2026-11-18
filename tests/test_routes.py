@@ -2,6 +2,8 @@ import numpy as np
 
 import app as app_module
 import database
+import liveness
+import privacy
 import recognition
 from conftest import PASSWORD, add_person, csrf_from, fake_encoding
 
@@ -123,7 +125,8 @@ def test_remove_deletes_person_and_history(admin, db):
 # ---------------------------------------------------------------- registration
 
 def register_form(admin, **overrides):
-    data = {"f_name": "Elise", "l_name": "Mucyo", "contact": "0781234567", "consent": "yes"}
+    data = {"f_name": "Elise", "l_name": "Mucyo", "contact": "0781234567", "consent": "yes",
+            "consent_version": privacy.CONSENT_VERSION}
     data.update(overrides)
     data["csrf_token"] = csrf_from(admin, "/known")
     return admin.post("/register", data=data)
@@ -191,6 +194,10 @@ def test_register_status_requires_admin(client):
 
 # ---------------------------------------------------------------- kiosk
 
+OPEN_EYES = liveness.FaceSignals(ear=0.30, yaw=0.0)
+CLOSED_EYES = liveness.FaceSignals(ear=0.10, yaw=0.0)
+
+
 def kiosk_for(client):
     client.get("/attendance")
     with client.session_transaction() as sess:
@@ -204,7 +211,11 @@ def test_kiosk_check_in_flow(client, db):
     match = app_module.gallery.match(fake_encoding(1))
     assert match.status == "known" and match.name == "Elise M."
     for _ in range(recognition.CONFIRM_FRAMES):
-        kiosk.observe([match])
+        kiosk.observe([recognition.FaceObservation(None, match, OPEN_EYES)])
+    assert client.get("/attendance/status").get_json()["prompt"] == liveness.PROMPTS[liveness.BLINK]
+    assert not db.execute("SELECT id FROM attendance"), "nothing is recorded before the blink"
+    for signals in (OPEN_EYES, CLOSED_EYES, OPEN_EYES):
+        kiosk.observe([recognition.FaceObservation(None, match, signals)])
     status = client.get("/attendance/status").get_json()
     assert status["state"] == "confirmed" and status["name"] == "Elise M." and status["already"] is False
     assert status["time"].endswith(("AM", "PM"))
@@ -212,6 +223,16 @@ def test_kiosk_check_in_flow(client, db):
 
     response = client.get("/attendance/done", follow_redirects=True)
     assert "received, Elise M." in response.get_data(as_text=True)
+
+
+def test_kiosk_without_liveness(client, db, monkeypatch):
+    monkeypatch.setattr(app_module, "LIVENESS_CHALLENGES", None)
+    add_person(db, "Elise", "Mucyo", None, fake_encoding(1))
+    kiosk = kiosk_for(client)
+    match = app_module.gallery.match(fake_encoding(1))
+    for _ in range(recognition.CONFIRM_FRAMES):
+        kiosk.observe([recognition.FaceObservation(None, match)])
+    assert client.get("/attendance/status").get_json()["state"] == "confirmed"
 
 
 def test_done_without_check_in_is_not_confirmed(client):

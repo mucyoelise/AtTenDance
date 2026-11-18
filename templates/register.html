@@ -31,13 +31,11 @@
       </div>
 
       <div class="consent-box">
-        <p class="consent-text">
-          With your consent, the app stores face encodings for recognition. It does not save camera images.
-          An administrator can delete your profile and attendance history.
-        </p>
+        <p class="consent-text">{{ consent.CONSENT_TEXT }}</p>
+        <input type="hidden" name="consent_version" value="{{ consent.CONSENT_VERSION }}">
         <label class="consent-check" for="consent">
           <input type="checkbox" id="consent" name="consent" value="yes" required>
-          <span>I consent to face recognition for attendance.</span>
+          <span>{{ consent.CONSENT_STATEMENT }}</span>
         </label>
       </div>
     </div>

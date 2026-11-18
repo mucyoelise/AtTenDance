@@ -14,7 +14,8 @@ import cv2
 import face_recognition
 import numpy as np
 
-from database import ENCODING_LENGTH, decode_face, get_db
+from database import ENCODING_LENGTH, EncryptionKeyError, decode_face, get_db
+from liveness import FaceSignals, LivenessCheck, face_signals
 from myfunctions import Annotation
 
 log = logging.getLogger(__name__)
@@ -35,6 +36,10 @@ CONFIRM_FRAMES = 3
 CONFIRMATION_SHOW_SECONDS = 6
 # Faces seen longer ago than this no longer count as "in view".
 FACES_STALE_SECONDS = 2.0
+# With liveness on, the person being verified is forgotten after this long
+# without a face, or when the face box moves too far between frames.
+TRACK_LOST_SECONDS = 1.5
+TRACK_MIN_OVERLAP = 0.3
 # Reload encodings from the database at least this often (covers edits made
 # by another process); routes also invalidate the cache after changes.
 GALLERY_REFRESH_SECONDS = 60
@@ -129,6 +134,9 @@ def _load_gallery_from_db():
         except ValueError:
             log.warning("Skipping face encoding %s: stored value is invalid", row["id"])
             continue
+        except EncryptionKeyError as error:
+            log.error("Skipping face encoding %s: %s", row["id"], error)
+            continue
         ids.append(row["person_id"])
     matrix = np.array(encodings) if encodings else np.empty((0, ENCODING_LENGTH))
     return np.array(ids, dtype=np.int64), matrix, names
@@ -178,6 +186,13 @@ class FaceGallery:
 # ---------------------------------------------------------------- kiosk
 
 @dataclass(frozen=True)
+class FaceObservation:
+    location: tuple | None
+    match: Match
+    signals: FaceSignals | None = None
+
+
+@dataclass(frozen=True)
 class Confirmation:
     id: int
     person_id: int
@@ -187,60 +202,173 @@ class Confirmation:
     at: float          # monotonic time of confirmation
 
 
-class KioskState:
-    """Per-browser attendance state: frame agreement and the latest check-in."""
+class _Subject:
+    """The one person a liveness-checking kiosk is currently verifying."""
 
-    def __init__(self, record):
+    def __init__(self, match, location, check, now):
+        self.person_id = match.person_id
+        self.name = match.name
+        self.location = location
+        self.check = check
+        self.last_seen = now
+        self.recorded = False
+        self.retries = 0
+
+
+def box_overlap(a, b):
+    """Intersection over union of two (top, right, bottom, left) boxes; 1.0 if either is unknown."""
+    if a is None or b is None:
+        return 1.0
+    top, bottom = max(a[0], b[0]), min(a[2], b[2])
+    left, right = max(a[3], b[3]), min(a[1], b[1])
+    intersection = max(0, bottom - top) * max(0, right - left)
+    area = lambda box: max(0, box[2] - box[0]) * max(0, box[1] - box[3])
+    union = area(a) + area(b) - intersection
+    return intersection / union if union else 0.0
+
+
+class KioskState:
+    """Per-browser attendance state: frame agreement, liveness and the latest check-in.
+
+    Without liveness (challenges=None), several people can be recognised at
+    once and each is recorded after CONFIRM_FRAMES agreeing frames.
+
+    With liveness, one person at a time is recognised, then followed by the
+    position of their face (a blink or a head turn can make the match itself
+    briefly uncertain) until they complete the challenge.
+    """
+
+    def __init__(self, record, challenges=None, on_liveness_failed=None, mirrored=False):
         # record(person_id) -> (stored HH:MM:SS, already_checked_in)
         self._record = record
+        self._challenges = challenges
+        self._on_liveness_failed = on_liveness_failed
+        self._mirrored = mirrored
         self._lock = threading.Lock()
         self._streaks = {}
+        self._subject = None
         self._sequence = 0
         self._faces = []
         self._faces_at = 0.0
         self.confirmation = None
 
-    def observe(self, matches, now=None):
-        """Update state from one analysed frame. Returns a label state per match:
-        "confirmed", "checking", "uncertain" or "unknown"."""
+    @property
+    def liveness_enabled(self):
+        return self._challenges is not None
+
+    def observe(self, faces, now=None):
+        """Update state from one analysed frame of FaceObservations. Returns a label
+        state per face: "confirmed", "checking", "liveness", "multiple",
+        "uncertain" or "unknown"."""
         now = time.monotonic() if now is None else now
-        states, seen, to_record = [], set(), []
+        to_record, failed = [], []
         with self._lock:
-            for match in matches:
-                if match.status != "known":
-                    states.append(match.status)
-                    continue
-                seen.add(match.person_id)
-                streak = self._streaks.get(match.person_id, 0) + 1
-                self._streaks[match.person_id] = streak
-                if streak == CONFIRM_FRAMES:
-                    to_record.append(match)
-                states.append("confirmed" if streak >= CONFIRM_FRAMES else "checking")
-            for person_id in list(self._streaks):
-                if person_id not in seen:
-                    del self._streaks[person_id]
+            if self._subject and now - self._subject.last_seen > TRACK_LOST_SECONDS:
+                self._subject = None
+            if not faces:
+                self._streaks.clear()
+                states = []
+            elif self.liveness_enabled:
+                states = self._observe_one(faces, now, to_record, failed)
+            else:
+                states = self._observe_many(faces, to_record)
             self._faces = states
             self._faces_at = now
-        for match in to_record:
-            stored_time, already = self._record(match.person_id)
+        for person_id in failed:
+            if self._on_liveness_failed:
+                self._on_liveness_failed(person_id)
+        for person_id, name in to_record:
+            stored_time, already = self._record(person_id)
             with self._lock:
                 self._sequence += 1
-                self.confirmation = Confirmation(self._sequence, match.person_id, match.name,
-                                                 stored_time, already, now)
+                self.confirmation = Confirmation(self._sequence, person_id, name, stored_time, already, now)
         return states
+
+    def _observe_many(self, faces, to_record):
+        states, seen = [], set()
+        for face in faces:
+            match = face.match
+            if match.status != "known":
+                states.append(match.status)
+                continue
+            seen.add(match.person_id)
+            streak = self._streaks.get(match.person_id, 0) + 1
+            self._streaks[match.person_id] = streak
+            if streak == CONFIRM_FRAMES:
+                to_record.append((match.person_id, match.name))
+            states.append("confirmed" if streak >= CONFIRM_FRAMES else "checking")
+        for person_id in list(self._streaks):
+            if person_id not in seen:
+                del self._streaks[person_id]
+        return states
+
+    def _observe_one(self, faces, now, to_record, failed):
+        if len(faces) > 1:
+            self._subject = None
+            self._streaks.clear()
+            return ["multiple"] * len(faces)
+        face = faces[0]
+        match = face.match
+        subject = self._subject
+        if subject:
+            other_person = match.status == "known" and match.person_id != subject.person_id
+            if other_person or box_overlap(face.location, subject.location) < TRACK_MIN_OVERLAP:
+                self._subject = subject = None
+        if subject:
+            subject.location = face.location
+            subject.last_seen = now
+            if subject.recorded:
+                return ["confirmed"]
+            subject.check.update(face.signals)
+            if subject.check.passed:
+                subject.recorded = True
+                to_record.append((subject.person_id, subject.name))
+                return ["confirmed"]
+            if subject.check.expired(now):
+                failed.append(subject.person_id)
+                subject.check = LivenessCheck(self._challenges(), now, self._mirrored)
+                subject.retries += 1
+            return ["liveness"]
+
+        # Not following anyone yet: wait for CONFIRM_FRAMES agreeing frames.
+        if match.status != "known":
+            self._streaks.clear()
+            return [match.status]
+        streak = self._streaks.get(match.person_id, 0) + 1
+        self._streaks = {match.person_id: streak}
+        if streak < CONFIRM_FRAMES:
+            return ["checking"]
+        self._streaks.clear()
+        self._subject = _Subject(match, face.location, LivenessCheck(self._challenges(), now, self._mirrored), now)
+        self._subject.check.update(face.signals)
+        return ["liveness"]
+
+    def liveness_hint(self):
+        with self._lock:
+            subject = self._subject
+            return subject.check.short_label if subject and not subject.recorded else ""
 
     def status(self, now=None):
         now = time.monotonic() if now is None else now
         with self._lock:
             c = self.confirmation
-            if c and now - c.at <= CONFIRMATION_SHOW_SECONDS:
-                return {"state": "confirmed", "id": c.id, "name": c.name, "time": c.time, "already": c.already}
             faces = self._faces if now - self._faces_at <= FACES_STALE_SECONDS else []
-        if not faces:
-            return {"state": "idle"}
-        for state in ("confirmed", "checking", "uncertain"):
+            confirmed = {"state": "confirmed", "id": c.id, "name": c.name, "time": c.time,
+                         "already": c.already} if c else None
+            if c and now - c.at <= CONFIRMATION_SHOW_SECONDS:
+                return confirmed
+            if not faces:
+                return {"state": "idle"}
+            if "confirmed" in faces and confirmed:
+                return confirmed
+            subject = self._subject
+            if "liveness" in faces and subject:
+                return {"state": "liveness", "name": subject.name, "prompt": subject.check.prompt,
+                        "step": subject.check.index + 1, "steps": len(subject.check.steps),
+                        "retry": subject.retries > 0}
+        for state in ("multiple", "checking", "uncertain"):
             if state in faces:
-                return {"state": "checking" if state == "confirmed" else state}
+                return {"state": state}
         return {"state": "unknown"}
 
     def recent_confirmation(self, within_seconds, now=None):
@@ -254,18 +382,28 @@ class KioskState:
             self.confirmation = None
 
 
+def face_landmarks(rgb, locations):
+    return face_recognition.face_landmarks(rgb, locations)
+
+
 def make_attendance_processor(gallery, kiosk):
     labels = {"checking": ("{name} ...", AMBER), "confirmed": ("{name} - checked in", GREEN),
+              "liveness": ("{name}: {hint}", AMBER), "multiple": ("One person at a time", AMBER),
               "uncertain": ("Hold still", AMBER), "unknown": ("Unknown", RED)}
 
     def process(frame):
         rgb, locations = detect_faces(frame)
         matches = [gallery.match(e) for e in encode_faces(rgb, locations)]
-        states = kiosk.observe(matches)
+        signals = [None] * len(locations)
+        if kiosk.liveness_enabled and len(locations) == 1:
+            signals = [face_signals(points) for points in face_landmarks(rgb, locations)] or [None]
+        faces = [FaceObservation(loc, m, sig) for loc, m, sig in zip(locations, matches, signals)]
+        states = kiosk.observe(faces)
+        hint = kiosk.liveness_hint()
         annotations = []
-        for location, match, state in zip(locations, matches, states):
+        for face, state in zip(faces, states):
             text, color = labels[state]
-            annotations.append(Annotation(location, text.format(name=match.name), color))
+            annotations.append(Annotation(face.location, text.format(name=face.match.name, hint=hint), color))
         return annotations
 
     return process

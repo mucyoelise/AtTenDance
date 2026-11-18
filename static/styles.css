@@ -514,3 +514,16 @@ main .btn.btn-danger:hover {
 #enroll-message[data-state="ready"] { color: var(--clr-green); font-weight: var(--fw-bold); }
 #enroll-message[data-state="error"] { color: var(--clr-red); font-weight: var(--fw-bold); }
 main .btn:disabled { opacity: .55; cursor: not-allowed; }
+
+/* ---------- privacy page ---------- */
+.privacy-summary {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr));
+    gap: 1rem 1.5rem;
+    margin: 0;
+}
+.privacy-summary dt { font-size: .85rem; color: var(--clr-darkblue); font-weight: var(--fw-bold); }
+.privacy-summary dd { margin: .15rem 0 0; }
+.audit-detail { display: inline-block; margin-right: .75rem; font-size: .9rem; }
+.kiosk-status[data-state="liveness"],
+.kiosk-status[data-state="multiple"] { background: #fff4d6; border-color: #f0c75e; color: #6b4e00; }
