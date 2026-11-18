@@ -88,9 +88,10 @@ def test_attendance_sorted_chronologically(admin, db):
 
     csv_text = admin.get("/attendance.csv?date=2026-11-18").get_data(as_text=True)
     lines = csv_text.strip().splitlines()
-    assert lines[0] == "First name,Last name,Phone number,Date,Time"
-    assert lines[1] == "Morning,Person,0780000001,2026-11-18,09:15 AM"
-    assert lines[2] == "Afternoon,Person,0780000002,2026-11-18,01:30 PM"
+    # Original columns keep their positions; Status and Minutes late are appended.
+    assert lines[0] == "First name,Last name,Phone number,Date,Time,Status,Minutes late"
+    assert lines[1] == "Morning,Person,0780000001,2026-11-18,09:15 AM,Present,"
+    assert lines[2] == "Afternoon,Person,0780000002,2026-11-18,01:30 PM,Present,"
 
 
 def test_edit_preserves_leading_zero(admin, db):

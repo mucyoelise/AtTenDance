@@ -5,7 +5,7 @@ import os
 import secrets
 import threading
 import time as clock
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from functools import wraps
 
 import click
@@ -13,6 +13,7 @@ from flask import (Flask, Response, flash, jsonify, redirect, render_template,
                    request, session, url_for)
 from flask_session import Session
 
+import analytics
 import cv2
 import privacy
 from database import (decode_face, encode_face, encryption_enabled, get_db,
@@ -299,37 +300,239 @@ def index():
     return render_template("landing.html")
 
 
+def csv_cell(value):
+    """Neutralize spreadsheet formulas in exported text (CSV injection)."""
+    text = "" if value is None else str(value)
+    return "'" + text if text[:1] in ("=", "+", "-", "@", "\t", "\r") else text
+
+
+def csv_response(header, rows, filename):
+    output = io.StringIO()
+    writer = csv.writer(output)
+    writer.writerow(header)
+    for row in rows:
+        writer.writerow([csv_cell(value) for value in row])
+    return Response(output.getvalue(), mimetype="text/csv",
+                    headers={"Content-Disposition": f"attachment; filename={filename}"})
+
+
+STATUS_LABELS = {"on_time": "On time", "late": "Late", "present": "Present", "absent": "Absent",
+                 "pending": "Not yet", "at_risk": "At risk", "ok": "On track"}
+
+
+@app.template_filter("status_label")
+def status_label(status, minutes_late=0):
+    if status == "late" and minutes_late:
+        return f"Late by {minutes_late} min"
+    return STATUS_LABELS.get(status, status)
+
+
+@app.template_filter("percent")
+def percent(value):
+    return "—" if value is None else f"{value * 100:.0f}%"
+
+
 @app.route("/admin")
 @login_required
 def admin_home():
     selected = valid_date(request.args.get("date")) or date.today()
-    rows = get_db().execute("SELECT people.first_name, people.last_name, people.contact, attendance.time FROM people JOIN attendance ON people.id = attendance.person_id WHERE attendance.date = ? ORDER BY attendance.time", selected.isoformat())
-    return render_template("index.html", attendees=rows, date=selected.isoformat())
+    overview = analytics.day_overview(get_db(), selected)
+    return render_template("index.html", attendees=overview["present"], missing=overview["missing"],
+                           session_info=overview["session"], schedule_configured=overview["schedule_configured"],
+                           date=selected.isoformat(), is_today=selected == date.today())
 
 
 @app.route("/known")
 @login_required
 def known():
-    people = get_db().execute(
-        "SELECT people.id, first_name, last_name, contact, "
-        "(SELECT given_at FROM consents WHERE consents.person_id = people.id ORDER BY id DESC LIMIT 1) AS consent_at, "
-        "(SELECT COUNT(*) FROM face_encodings WHERE face_encodings.person_id = people.id) AS samples "
-        "FROM people ORDER BY last_name, first_name")
-    return render_template("list.html", people=people, date=date.today())
+    query = request.args.get("q", "").strip()[:80]
+    sql = ("SELECT people.id, first_name, last_name, contact, "
+           "(SELECT given_at FROM consents WHERE consents.person_id = people.id ORDER BY id DESC LIMIT 1) AS consent_at, "
+           "(SELECT COUNT(*) FROM face_encodings WHERE face_encodings.person_id = people.id) AS samples, "
+           "(SELECT MAX(date) FROM attendance WHERE attendance.person_id = people.id) AS last_seen "
+           "FROM people")
+    params = []
+    if query:
+        # "!" escapes LIKE wildcards (a backslash confuses cs50's SQL tokenizer).
+        pattern = "%" + query.replace("!", "!!").replace("%", "!%").replace("_", "!_") + "%"
+        sql += (" WHERE first_name LIKE ? ESCAPE '!' OR last_name LIKE ? ESCAPE '!' "
+                "OR (first_name || ' ' || last_name) LIKE ? ESCAPE '!' OR contact LIKE ? ESCAPE '!'")
+        params = [pattern] * 4
+    sql += " ORDER BY last_name, first_name"
+    total = get_db().execute("SELECT COUNT(*) AS n FROM people")[0]["n"]
+    return render_template("list.html", people=get_db().execute(sql, *params), query=query, total=total,
+                           date=date.today())
 
 
 @app.route("/attendance.csv")
 @login_required
 def export_attendance():
     selected = valid_date(request.args.get("date")) or date.today()
-    rows = get_db().execute("SELECT people.first_name, people.last_name, people.contact, attendance.date, attendance.time FROM people JOIN attendance ON people.id = attendance.person_id WHERE attendance.date = ? ORDER BY attendance.time", selected.isoformat())
-    output = io.StringIO()
-    writer = csv.writer(output)
-    writer.writerow(["First name", "Last name", "Phone number", "Date", "Time"])
-    for row in rows:
-        writer.writerow([row["first_name"], row["last_name"], row["contact"], row["date"], clock_time(row["time"])])
+    overview = analytics.day_overview(get_db(), selected)
+    rows = [[r["first_name"], r["last_name"], r["contact"], selected.isoformat(), clock_time(r["time"]),
+             STATUS_LABELS[r["status"]], r["minutes_late"] or ""] for r in overview["present"]]
     log_event("attendance_exported", date=selected.isoformat(), rows=len(rows))
-    return Response(output.getvalue(), mimetype="text/csv", headers={"Content-Disposition": f"attachment; filename=attendance-{selected.isoformat()}.csv"})
+    return csv_response(["First name", "Last name", "Phone number", "Date", "Time", "Status", "Minutes late"],
+                        rows, f"attendance-{selected.isoformat()}.csv")
+
+
+# ---------------------------------------------------------------- analytics
+
+PERIOD_PRESETS = {"7": "Last 7 days", "30": "Last 30 days", "90": "Last 90 days"}
+
+
+def selected_period():
+    """(start, end, preset) from ?days=7|30|90 or ?start=&end=; defaults to 30 days."""
+    today = date.today()
+    start, end = valid_date(request.args.get("start")), valid_date(request.args.get("end"))
+    if start and end and start <= end:
+        return start, min(end, today), None
+    days = request.args.get("days", "30")
+    if days not in PERIOD_PRESETS:
+        days = "30"
+    return today - timedelta(days=int(days) - 1), today, days
+
+
+@app.route("/dashboard")
+@login_required
+def dashboard():
+    start, end, preset = selected_period()
+    report = analytics.build_report(get_db(), start, end)
+    rate_chart = analytics.column_chart([d["rate"] for d in report.daily], top=1)
+    arrival_chart = analytics.column_chart([b["count"] for b in report.arrivals], max_bar=24, min_band=40)
+    return render_template("dashboard.html", report=report, start=start, end=end, preset=preset,
+                           presets=PERIOD_PRESETS, rate_chart=rate_chart, arrival_chart=arrival_chart,
+                           at_risk_rate=analytics.AT_RISK_RATE, at_risk_consecutive=analytics.AT_RISK_CONSECUTIVE)
+
+
+@app.route("/dashboard.csv")
+@login_required
+def export_dashboard():
+    start, end, _ = selected_period()
+    report = analytics.build_report(get_db(), start, end)
+    rows = [[p.first_name, p.last_name, p.expected, p.present, p.late, p.absences,
+             "" if p.rate is None else f"{p.rate * 100:.0f}", f"{p.average_minutes_late:.0f}" if p.late else "",
+             p.consecutive_absences, p.last_seen.isoformat() if p.last_seen else "", "yes" if p.at_risk else "no"]
+            for p in report.people]
+    log_event("attendance_exported", start=start.isoformat(), end=end.isoformat(), rows=len(rows), kind="summary")
+    return csv_response(["First name", "Last name", "Expected days", "Present", "Late", "Absent", "Attendance %",
+                         "Average minutes late", "Absences in a row", "Last seen", "At risk"],
+                        rows, f"attendance-summary-{start.isoformat()}-to-{end.isoformat()}.csv")
+
+
+@app.route("/person/<int:person_id>")
+@login_required
+def person_detail(person_id):
+    db = get_db()
+    found = db.execute("SELECT id, first_name, last_name, contact, created_at FROM people WHERE id = ?", person_id)
+    if not found:
+        return apology("We couldn't find that person.", 404)
+    person = found[0]
+    today = date.today()
+    start = today - timedelta(days=89)
+    schedule = analytics.load_schedule(db)
+    rows = db.execute("SELECT date, time FROM attendance WHERE person_id = ? AND date >= ?", person_id, start.isoformat())
+    check_ins = {analytics.to_date(r["date"]): r["time"] for r in rows}
+    all_days = db.execute("SELECT DISTINCT date FROM attendance WHERE date >= ?", start.isoformat())
+    sessions = analytics.session_days(schedule, start, today, [analytics.to_date(r["date"]) for r in all_days])
+    stats = analytics.person_stats(person, sessions, check_ins, today)
+    history = analytics.person_day_statuses(person, sessions, check_ins, today)
+    extra = [(d, check_ins[d]) for d in check_ins if d not in sessions]
+    history = sorted(history + [(d, "present", 0, t) for d, t in extra], reverse=True)[:60]
+    consent = db.execute("SELECT version, given_at FROM consents WHERE person_id = ? ORDER BY id DESC LIMIT 1", person_id)
+    samples = db.execute("SELECT COUNT(*) AS n FROM face_encodings WHERE person_id = ?", person_id)[0]["n"]
+    return render_template("person.html", person=person, stats=stats, history=history,
+                           consent=consent[0] if consent else None, samples=samples,
+                           schedule_configured=schedule.configured)
+
+
+# ---------------------------------------------------------------- schedule
+
+def _grace(value, default=None):
+    if value in (None, ""):
+        return default
+    try:
+        minutes = int(value)
+    except ValueError:
+        return None
+    return minutes if 0 <= minutes <= 240 else None
+
+
+@app.route("/schedule", methods=["GET", "POST"])
+@login_required
+def schedule():
+    db = get_db()
+    if request.method == "POST":
+        rows, errors = [], []
+        for weekday, name in enumerate(analytics.WEEKDAYS):
+            if request.form.get(f"day{weekday}") != "on":
+                continue
+            start = analytics.parse_time(request.form.get(f"start{weekday}"))
+            grace = _grace(request.form.get(f"grace{weekday}"), analytics.DEFAULT_GRACE_MINUTES)
+            if start is None:
+                errors.append(f"Enter a start time for {name}.")
+            elif grace is None:
+                errors.append(f"Grace period for {name} must be 0 to 240 minutes.")
+            else:
+                rows.append((weekday, start.strftime("%H:%M"), grace))
+        if errors:
+            for error in errors:
+                flash(error, "danger")
+            return redirect(url_for("schedule"))
+        db.execute("BEGIN")
+        try:
+            db.execute("DELETE FROM schedule")
+            for weekday, start, grace in rows:
+                db.execute("INSERT INTO schedule (weekday, start_time, grace_minutes) VALUES (?, ?, ?)", weekday, start, grace)
+            db.execute("COMMIT")
+        except Exception:
+            db.execute("ROLLBACK")
+            raise
+        log_event("schedule_updated", days={analytics.WEEKDAYS[w]: f"{s} +{g} min" for w, s, g in rows})
+        flash("Schedule saved.")
+        return redirect(url_for("schedule"))
+    weekly = {r["weekday"]: r for r in db.execute("SELECT * FROM schedule")}
+    exceptions = db.execute("SELECT * FROM schedule_exceptions WHERE date >= ? ORDER BY date",
+                            (date.today() - timedelta(days=90)).isoformat())
+    return render_template("schedule.html", weekdays=analytics.WEEKDAYS, weekly=weekly, exceptions=exceptions,
+                           default_grace=analytics.DEFAULT_GRACE_MINUTES, today=date.today().isoformat())
+
+
+@app.route("/schedule/exceptions", methods=["POST"])
+@login_required
+def add_schedule_exception():
+    day = valid_date(request.form.get("date"))
+    kind = request.form.get("kind")
+    note = request.form.get("note", "").strip()[:120] or None
+    start = analytics.parse_time(request.form.get("start")) if kind == "session" else None
+    grace = _grace(request.form.get("grace"))
+    if not day:
+        flash("Choose a date for the exception.", "danger")
+    elif kind not in {"closed", "session"}:
+        flash("Choose whether there is no session or a different start time.", "danger")
+    elif kind == "session" and start is None:
+        flash("Enter the start time for that day.", "danger")
+    elif request.form.get("grace") and grace is None:
+        flash("Grace period must be 0 to 240 minutes.", "danger")
+    else:
+        get_db().execute("INSERT OR REPLACE INTO schedule_exceptions (date, start_time, grace_minutes, note) VALUES (?, ?, ?, ?)",
+                         day.isoformat(), start.strftime("%H:%M") if start else None,
+                         grace if kind == "session" else None, note)
+        log_event("schedule_exception_saved", date=day.isoformat(),
+                  start=start.strftime("%H:%M") if start else "no session")
+        flash("Exception saved.")
+    return redirect(url_for("schedule"))
+
+
+@app.route("/schedule/exceptions/<day>/delete", methods=["POST"])
+@login_required
+def delete_schedule_exception(day):
+    parsed = valid_date(day)
+    if parsed:
+        get_db().execute("DELETE FROM schedule_exceptions WHERE date = ?", parsed.isoformat())
+        log_event("schedule_exception_removed", date=parsed.isoformat())
+        flash("Exception removed.")
+    return redirect(url_for("schedule"))
 
 
 @app.route("/person/<int:person_id>/edit", methods=["GET", "POST"])
@@ -379,7 +582,8 @@ def remove():
         log_event("person_removed", person_id, name=display_name(found[0]["first_name"], found[0]["last_name"]))
         flash("Person and attendance history removed.")
         return redirect(url_for("known"))
-    return render_template("remove.html", people=db.execute("SELECT id, first_name, last_name FROM people ORDER BY last_name, first_name"))
+    return render_template("remove.html", people=db.execute("SELECT id, first_name, last_name FROM people ORDER BY last_name, first_name"),
+                           selected=request.args.get("person_id", type=int))
 
 
 @app.route("/privacy")
@@ -437,8 +641,8 @@ def register():
     captured_at = datetime.now().isoformat(timespec="seconds")
     db.execute("BEGIN")
     try:
-        person_id = db.execute("INSERT INTO people (first_name, last_name, contact) VALUES (?, ?, ?)",
-                               form["f_name"], form["l_name"], form["contact"])
+        person_id = db.execute("INSERT INTO people (first_name, last_name, contact, created_at) VALUES (?, ?, ?, ?)",
+                               form["f_name"], form["l_name"], form["contact"], captured_at)
         samples = enrollment.samples()
         for sample in samples:
             db.execute("INSERT INTO face_encodings (person_id, encoding, created_at) VALUES (?, ?, ?)",

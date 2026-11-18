@@ -89,8 +89,11 @@ The tests use a temporary database and do not need a camera.
 ## Features
 
 - Public visitors can mark attendance for already registered people. Administrator login protects attendance history, contact details, registration, editing, deletion, and CSV export.
-- Attendance can be filtered by day. The attendance list shows each attendee's last name, first name, phone number, and check-in time.
-- CSV exports include first name, last name, phone number, date, and time for the selected day.
+- **Schedule.** On the Schedule page, set a start time and grace period for each weekday with a session, and add exceptions for holidays or one-off start times. Check-ins later than the start time plus the grace period are late; registered people without a check-in on a session day are absent from the day they were registered. Until a schedule is set, days on which anyone checked in count as session days and nobody is marked late.
+- **Dashboard.** Attendance rate, late arrivals, average lateness and people at risk (attendance below 75%, or 3 or more absences in a row) for the last 7, 30 or 90 days or a custom range; a daily attendance-rate chart and an arrival-time chart, each with a table view; and a per-person summary, exportable as CSV.
+- Attendance can be filtered by day. The attendance list shows each attendee's last name, first name, phone number, check-in time and status (on time, or late by how many minutes), followed by everyone absent that day.
+- CSV exports include first name, last name, phone number, date, time, status and minutes late for the selected day. Values that a spreadsheet would treat as a formula are prefixed with an apostrophe.
+- Known People can be searched by name or phone number. Each person has a page with their attendance rate, lateness and history for the last 90 days.
 - Phone numbers come from the person's current profile, so editing a contact updates what is shown in attendance records and future exports.
 - A person can be edited, or removed together with their attendance history.
 - Registration requires explicit consent and a single face in view. The camera captures 3 to 5 face samples from slightly different angles, guided by prompts under the preview, and rejects samples that are too small, dark, bright or blurry. A face that is already registered cannot be registered again.

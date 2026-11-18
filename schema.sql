@@ -1,4 +1,4 @@
--- AtTenDance schema, version 3 (tracked in PRAGMA user_version).
+-- AtTenDance schema, version 4 (tracked in PRAGMA user_version).
 -- Apply with `flask --app app init-db`. The app also applies it on startup.
 
 CREATE TABLE IF NOT EXISTS people (
@@ -6,7 +6,10 @@ CREATE TABLE IF NOT EXISTS people (
     first_name TEXT NOT NULL,
     last_name TEXT NOT NULL,
     -- Stored as text so leading zeros (e.g. 078...) are preserved.
-    contact TEXT
+    contact TEXT,
+    -- When the person was registered (ISO date or date-time); absences are
+    -- only counted from this day on.
+    created_at TEXT
 );
 
 -- Several encodings per person (captured from slightly different angles)
@@ -59,3 +62,22 @@ CREATE TABLE IF NOT EXISTS audit_log (
 );
 
 CREATE INDEX IF NOT EXISTS audit_log_at ON audit_log(at);
+
+-- Weekly schedule: the expected start time for each weekday that has a
+-- session. Check-ins later than start_time + grace_minutes count as late.
+CREATE TABLE IF NOT EXISTS schedule (
+    -- 0 = Monday ... 6 = Sunday (Python's date.weekday()).
+    weekday INTEGER PRIMARY KEY CHECK (weekday BETWEEN 0 AND 6),
+    -- HH:MM, 24-hour.
+    start_time TEXT NOT NULL,
+    grace_minutes INTEGER NOT NULL DEFAULT 5 CHECK (grace_minutes >= 0)
+);
+
+-- One-off changes to the weekly schedule: a holiday (start_time NULL) or a
+-- different start time, including a session on a normally free day.
+CREATE TABLE IF NOT EXISTS schedule_exceptions (
+    date TEXT PRIMARY KEY,
+    start_time TEXT,
+    grace_minutes INTEGER CHECK (grace_minutes IS NULL OR grace_minutes >= 0),
+    note TEXT
+);

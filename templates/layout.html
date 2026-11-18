@@ -15,11 +15,13 @@
       <div class="collapse navbar-collapse" id="navbar">
         <ul class="navbar-nav ms-auto align-items-md-center gap-md-1">
           {% if session.get('admin') %}
-          <li class="nav-item"><a class="nav-link" href="{{ url_for('admin_home') }}">Attendance records</a></li>
-          <li class="nav-item"><a class="nav-link" href="{{ url_for('register') }}">Register</a></li>
-          <li class="nav-item"><a class="nav-link" href="{{ url_for('remove') }}">Remove</a></li>
-          <li class="nav-item"><a class="nav-link" href="{{ url_for('known') }}">Known People</a></li>
-          <li class="nav-item"><a class="nav-link" href="{{ url_for('privacy_page') }}">Privacy</a></li>
+          {% set endpoint = request.endpoint %}
+          <li class="nav-item"><a class="nav-link{% if endpoint == 'dashboard' %} active{% endif %}" href="{{ url_for('dashboard') }}">Dashboard</a></li>
+          <li class="nav-item"><a class="nav-link{% if endpoint == 'admin_home' %} active{% endif %}" href="{{ url_for('admin_home') }}">Attendance records</a></li>
+          <li class="nav-item"><a class="nav-link{% if endpoint in ('known', 'person_detail', 'edit_person', 'remove') %} active{% endif %}" href="{{ url_for('known') }}">Known People</a></li>
+          <li class="nav-item"><a class="nav-link{% if endpoint == 'register' %} active{% endif %}" href="{{ url_for('register') }}">Register</a></li>
+          <li class="nav-item"><a class="nav-link{% if endpoint == 'schedule' %} active{% endif %}" href="{{ url_for('schedule') }}">Schedule</a></li>
+          <li class="nav-item"><a class="nav-link{% if endpoint == 'privacy_page' %} active{% endif %}" href="{{ url_for('privacy_page') }}">Privacy</a></li>
           <li class="nav-item"><a class="nav-link" href="{{ url_for('attendance') }}">Mark Attendance</a></li>
           <li class="nav-item">
             <form method="post" action="{{ url_for('logout') }}" class="m-0">
