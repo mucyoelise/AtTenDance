@@ -10,3 +10,9 @@ __pycache__/
 /attendance.db-wal
 /attendance.db-shm
 /flask_session/
+
+# Backups made automatically before a database migration
+/attendance.db.bak-*
+
+# Test caches
+.pytest_cache/

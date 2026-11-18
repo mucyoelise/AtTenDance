@@ -22,6 +22,7 @@
           <li class="nav-item"><a class="nav-link" href="{{ url_for('attendance') }}">Mark Attendance</a></li>
           <li class="nav-item">
             <form method="post" action="{{ url_for('logout') }}" class="m-0">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
               <button class="nav-link nav-logout" type="submit">Log out</button>
             </form>
           </li>

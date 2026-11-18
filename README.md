@@ -4,15 +4,15 @@ AtTenDance is a Flask attendance app that uses a local webcam and face recogniti
 
 ## Run locally
 
-Use Python 3 with Flask, Flask-Session, CS50, OpenCV, `face_recognition`, its `dlib` dependency, and `python-dotenv` installed. The computer running Flask must have an available camera for registration and attendance recognition. The app opens that computer's webcam directly, not the browser's camera.
+Use Python 3.14. Dependencies are pinned in `requirements.txt` (`requirements-dev.txt` adds the test tools). `dlib` builds from source on most systems and needs CMake and a C++ compiler. The computer running Flask must have an available camera for registration and attendance recognition. The app opens that computer's webcam directly, not the browser's camera.
 
 ### One-time configuration
 
-From the project folder, activate the existing virtual environment and install the `.env` loader if needed:
+From the project folder, activate the virtual environment and install the dependencies:
 
 ```bash
 source .venv/bin/activate
-python -m pip install python-dotenv
+python -m pip install -r requirements.txt
 ```
 
 Create a `.env` file in the project folder, or use the existing local file. Set your administrator password and a stable, random session secret:
@@ -28,7 +28,17 @@ Generate the secret once and paste the output as the `FLASK_SECRET_KEY` value:
 python -c 'import secrets; print(secrets.token_hex(32))'
 ```
 
-Keep `.env` private. It is excluded from Git by `.gitignore`, so a new checkout needs its own configuration. Flask loads it automatically when started through the Flask CLI with `python-dotenv` installed. Restart Flask after changing these values.
+Set `SESSION_COOKIE_SECURE=1` as well if the app is served over HTTPS. Keep `.env` private. It is excluded from Git by `.gitignore`, so a new checkout needs its own configuration. Flask loads it automatically when started through the Flask CLI with `python-dotenv` installed. Restart Flask after changing these values.
+
+### Database
+
+The app creates `attendance.db` automatically on first use. To create it ahead of time, or to upgrade a database from an older version of the app, run:
+
+```bash
+python -m flask --app app init-db
+```
+
+Upgrading copies the old file to `attendance.db.bak-<timestamp>` first. The upgrade keeps every person and check-in; if any record cannot be converted, nothing is changed. Phone numbers stored by older versions may already have lost a leading zero, so check the Known People list and edit any that look short.
 
 ### Start the app
 
@@ -43,6 +53,15 @@ You do not need to export the password or session secret each time. Open <http:/
 
 If the camera cannot be opened, check that it is connected, accessible to the computer running Flask, and available for use. You can still explore the interface without a working camera.
 
+## Tests
+
+```bash
+python -m pip install -r requirements-dev.txt
+python -m pytest
+```
+
+The tests use a temporary database and do not need a camera.
+
 ## Features
 
 - Public visitors can mark attendance for already registered people. Administrator login protects attendance history, contact details, registration, editing, deletion, and CSV export.
@@ -51,6 +70,7 @@ If the camera cannot be opened, check that it is connected, accessible to the co
 - Phone numbers come from the person's current profile, so editing a contact updates what is shown in attendance records and future exports.
 - A person can be edited, or removed together with their attendance history.
 - Registration requires explicit consent and a single face in view.
-- A unique database index prevents multiple attendance records for one person on one day. On its first creation, duplicate records already in the database are reduced to the earliest record for each person/day.
+- A unique database constraint prevents multiple attendance records for one person on one day.
+- Forms are protected against cross-site request forgery, and admin login is locked for 15 minutes after 5 failed attempts from the same address.
 
 Face encodings are sensitive biometric data. Register people only with their informed consent, restrict access to the machine and database file, and remove a person's profile when they withdraw consent. This local app does not encrypt its SQLite database or provide a multi-user camera service.
