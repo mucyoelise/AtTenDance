@@ -16,3 +16,6 @@ __pycache__/
 
 # Test caches
 .pytest_cache/
+
+# Self-signed certificates and private keys from `flask make-cert`
+/certs/

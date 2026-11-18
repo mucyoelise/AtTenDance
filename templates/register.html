@@ -2,6 +2,8 @@
 
 {% block title %}Register{% endblock %}
 
+{% from "_macros.html" import camera_view %}
+
 {% block main %}
 <form class="register-card" action="{{ url_for('register') }}" method="post">
   <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
@@ -11,12 +13,7 @@
 
     <div class="register-camera">
       <div class="camera-frame">
-        <img src="{{ url_for('video_feed', mode='register') }}" alt="Live camera preview"
-             class="webcam"
-             onerror="this.hidden=true; document.getElementById('camera-error').hidden=false;">
-        <p id="camera-error" class="camera-error" hidden>
-          The camera could not start. Check that it is connected and available to the computer running AtTenDance.
-        </p>
+        {{ camera_view("register", "Live camera preview") }}
       </div>
 
       <div class="enroll-progress" aria-live="polite">
@@ -77,22 +74,28 @@
   const message = document.getElementById("enroll-message");
   const submit = document.getElementById("register-submit");
   const hint = document.getElementById("register-hint");
+  function show(s) {
+    fill.style.width = `${Math.min(100, 100 * s.samples / s.target)}%`;
+    bar.setAttribute("aria-valuemax", s.target);
+    bar.setAttribute("aria-valuenow", s.samples);
+    count.textContent = `${s.samples} of ${s.target}`;
+    message.textContent = s.message;
+    message.dataset.state = s.duplicate ? "error" : (s.ready ? "ready" : "idle");
+    submit.disabled = !s.ready;
+    hint.textContent = s.ready ? "" : (s.duplicate
+      ? "This face is already registered."
+      : `At least ${s.minimum} samples are needed before registering.`);
+  }
+  const live = document.querySelector("[data-browser-camera]");
+  if (live) {
+    // Browser camera: every analysed frame comes back with the capture progress.
+    live.addEventListener("camera-status", (event) => show(event.detail));
+    return;
+  }
   async function poll() {
     try {
       const response = await fetch("{{ url_for('register_status') }}", {cache: "no-store"});
-      if (response.ok) {
-        const s = await response.json();
-        fill.style.width = `${Math.min(100, 100 * s.samples / s.target)}%`;
-        bar.setAttribute("aria-valuemax", s.target);
-        bar.setAttribute("aria-valuenow", s.samples);
-        count.textContent = `${s.samples} of ${s.target}`;
-        message.textContent = s.message;
-        message.dataset.state = s.duplicate ? "error" : (s.ready ? "ready" : "idle");
-        submit.disabled = !s.ready;
-        hint.textContent = s.ready ? "" : (s.duplicate
-          ? "This face is already registered."
-          : `At least ${s.minimum} samples are needed before registering.`);
-      }
+      if (response.ok) show(await response.json());
     } catch (_) { /* retry below */ }
     setTimeout(poll, 600);
   }

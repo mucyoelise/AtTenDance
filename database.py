@@ -20,8 +20,13 @@ _db = None
 _db_lock = threading.Lock()
 
 
+def data_dir():
+    """Where runtime data lives: DATA_DIR if set (e.g. a Docker volume), else the project folder."""
+    return os.environ.get("DATA_DIR") or BASE_DIR
+
+
 def database_path():
-    return os.environ.get("ATTENDANCE_DB") or os.path.join(BASE_DIR, "attendance.db")
+    return os.environ.get("ATTENDANCE_DB") or os.path.join(data_dir(), "attendance.db")
 
 
 def get_db():
