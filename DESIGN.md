@@ -70,3 +70,21 @@ A challenge not finished within 10 seconds is logged as `liveness_failed` and re
 ## Encryption at rest
 
 When `FACE_ENCRYPTION_KEY` is set, `encode_face()` stores `ATE1:` followed by a Fernet token (AES-128-CBC with HMAC-SHA256, from the `cryptography` package). `decode_face()` reads both forms, so `flask faces encrypt` and `faces decrypt` can convert rows one at a time. `get_db()` decrypts one encrypted row at startup and stops with a clear message if the key is missing or wrong; otherwise the kiosk would silently recognize nobody. The key protects encodings in database files and backups; it does not protect names, phone numbers or attendance, and anyone who can read `.env` on the server can read the encodings.
+
+## Schedule and analytics
+
+`schedule` holds one row per weekday with a session (0 = Monday, matching `date.weekday()`): start time (`HH:MM`) and grace minutes. `schedule_exceptions` overrides single dates: `start_time` NULL means no session (a holiday); otherwise it sets the start time, which also adds a session on a normally free day. An exception without its own grace uses that weekday's grace, or 5 minutes. The data model still allows one check-in per person per day, so a schedule describes one session per day.
+
+`analytics.py` is plain Python over rows from the database, so its rules are unit-tested without a camera or web request:
+
+- **Session days** come from the schedule. With no schedule at all, days on which anyone checked in count, without start times.
+- A person is **expected** on session days from their `people.created_at` date (schema v4; existing people were back-filled with their earliest check-in, face sample or consent).
+- Past expected days without a check-in are **absences**. Today without a check-in is *pending*, never absent.
+- A check-in more than `grace` minutes after the start is **late**; minutes late are counted from the start time. Check-ins on days without a session are kept and shown but not counted in rates.
+- A person is **at risk** with at least 3 expected days and a rate below 75% or at least 3 absences in a row. The thresholds are constants at the top of the module.
+
+`build_report()` computes the dashboard for a period: totals, per-day rates, arrival-time bins and per-person statistics, sorted at-risk first. `day_overview()` gives one day's present and absent lists for the attendance page and its CSV export. `/person/<id>` shows the last 90 days for one person.
+
+The dashboard charts are server-rendered SVG (`templates/_macros.html`, geometry from `analytics.column_chart()`), so they need no chart library and work offline. Each bar has a hover and keyboard-focus tooltip (`static/charts.js`, text set with `textContent`), and every chart has a "Show as table" view with the same numbers. Status always pairs a colour with an icon and a label.
+
+CSV exports pass every cell through `csv_cell()`, which prefixes values starting with `=`, `+`, `-`, `@`, tab or carriage return with an apostrophe so spreadsheets do not run them as formulas.

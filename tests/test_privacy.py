@@ -240,7 +240,7 @@ def test_v2_database_gains_privacy_tables(tmp_path):
     conn.close()
     assert database.init_db(path)
     conn = sqlite3.connect(path)
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == database.SCHEMA_VERSION
     tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     assert {"consents", "audit_log"} <= tables
     assert conn.execute("SELECT COUNT(*) FROM people").fetchone()[0] == 1

@@ -9,7 +9,7 @@ from datetime import datetime
 
 import numpy as np
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 SCHEMA_PATH = os.path.join(BASE_DIR, "schema.sql")
 ENCODING_DTYPE = np.dtype("<f8")
@@ -294,7 +294,24 @@ def _migrate_v2_to_v3(conn):
     _create_schema(conn)
 
 
-_MIGRATIONS = {0: _migrate_legacy_to_v1, 1: _migrate_v1_to_v2, 2: _migrate_v2_to_v3}
+def _migrate_v3_to_v4(conn):
+    """Add people.created_at (back-filled) and the schedule tables."""
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(people)")}
+    if "created_at" not in columns:
+        conn.execute("ALTER TABLE people ADD COLUMN created_at TEXT")
+    # Earliest evidence of each person: a check-in, a face sample or a consent.
+    conn.execute("""
+        UPDATE people SET created_at = NULLIF(min(
+            coalesce((SELECT min(date) FROM attendance WHERE person_id = people.id), '9999'),
+            coalesce((SELECT min(substr(created_at, 1, 10)) FROM face_encodings WHERE person_id = people.id), '9999'),
+            coalesce((SELECT min(substr(given_at, 1, 10)) FROM consents WHERE person_id = people.id), '9999')
+        ), '9999')
+        WHERE created_at IS NULL""")
+    conn.execute("UPDATE people SET created_at = ? WHERE created_at IS NULL", (datetime.now().date().isoformat(),))
+    _create_schema(conn)
+
+
+_MIGRATIONS = {0: _migrate_legacy_to_v1, 1: _migrate_v1_to_v2, 2: _migrate_v2_to_v3, 3: _migrate_v3_to_v4}
 
 
 def init_db(path=None):

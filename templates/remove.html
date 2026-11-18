@@ -12,9 +12,9 @@
     <div class="mb-3">
       <label class="form-label" for="person_id">Person</label>
       <select class="form-select" id="person_id" name="person_id" required>
-        <option value="" disabled selected>Choose a person…</option>
+        <option value="" disabled {% if not selected %}selected{% endif %}>Choose a person…</option>
         {% for person in people %}
-          <option value="{{ person.id }}">{{ person.first_name }} {{ person.last_name }}</option>
+          <option value="{{ person.id }}" {% if person.id == selected %}selected{% endif %}>{{ person.first_name }} {{ person.last_name }}</option>
         {% endfor %}
       </select>
     </div>

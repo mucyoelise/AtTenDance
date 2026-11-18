@@ -51,6 +51,9 @@ AUDIT_ACTIONS = {
     "retention_purge": "Expired records deleted",
     "faces_encrypted": "Face data encrypted",
     "faces_decrypted": "Face data decrypted",
+    "schedule_updated": "Weekly schedule changed",
+    "schedule_exception_saved": "Schedule exception saved",
+    "schedule_exception_removed": "Schedule exception removed",
 }
 
 
