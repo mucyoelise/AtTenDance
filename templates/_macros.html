@@ -54,3 +54,27 @@
     </g>
   </svg>
 {%- endmacro %}
+
+{#
+  Camera view for the kiosk and registration pages. With CAMERA_SOURCE=browser
+  this is the device's own camera (static/camera.js sends frames for analysis);
+  with CAMERA_SOURCE=server it is the server webcam's MJPEG stream.
+#}
+{% macro camera_view(mode, alt) -%}
+  {% if camera_source() == "browser" %}
+    <div class="camera-live" data-browser-camera
+         data-endpoint="{{ url_for('attendance_frame' if mode == 'attendance' else 'register_frame') }}"
+         data-csrf="{{ csrf_token() }}">
+      <video class="webcam camera-live__video" playsinline muted aria-label="{{ alt }}"></video>
+      <canvas class="camera-live__overlay" aria-hidden="true"></canvas>
+    </div>
+    <p id="camera-error" class="camera-error" role="alert" hidden></p>
+    <script src="{{ url_for('static', filename='camera.js') }}" defer></script>
+  {% else %}
+    <img src="{{ url_for('video_feed', mode=mode) }}" alt="{{ alt }}" class="webcam"
+         onerror="this.hidden=true; document.getElementById('camera-error').hidden=false;">
+    <p id="camera-error" class="camera-error" hidden>
+      The camera could not start. Check that it is connected and available to the computer running AtTenDance.
+    </p>
+  {% endif %}
+{%- endmacro %}

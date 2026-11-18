@@ -9,15 +9,18 @@ from datetime import date, datetime, timedelta
 from functools import wraps
 
 import click
-from flask import (Flask, Response, flash, jsonify, redirect, render_template,
-                   request, session, url_for)
+import numpy as np
+from cachelib.file import FileSystemCache
+from flask import (Flask, Response, abort, flash, jsonify, redirect,
+                   render_template, request, session, url_for)
 from flask_session import Session
+from werkzeug.middleware.proxy_fix import ProxyFix
 
 import analytics
 import cv2
 import privacy
-from database import (decode_face, encode_face, encryption_enabled, get_db,
-                      init_db, is_encrypted)
+from database import (SCHEMA_VERSION, data_dir, decode_face, encode_face,
+                      encryption_enabled, get_db, init_db, is_encrypted)
 from liveness import challenge_factory
 from myfunctions import VideoCamera, apology
 from privacy import audit
@@ -30,12 +33,42 @@ app = Flask(__name__)
 app.config["TEMPLATES_AUTO_RELOAD"] = True
 app.config["SECRET_KEY"] = os.environ.get("FLASK_SECRET_KEY") or secrets.token_hex(32)
 app.config["SESSION_PERMANENT"] = False
-app.config["SESSION_TYPE"] = "filesystem"
+# Server-side sessions as files: under DATA_DIR when set, else ./flask_session
+# (the same place the older "filesystem" session type used).
+app.config["SESSION_TYPE"] = "cachelib"
+app.config["SESSION_CACHELIB"] = FileSystemCache(
+    os.path.join(os.environ["DATA_DIR"] if os.environ.get("DATA_DIR") else os.getcwd(), "flask_session"),
+    threshold=500, mode=0o600)
 app.config["SESSION_COOKIE_HTTPONLY"] = True
 app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 # Enable when serving over HTTPS; browsers drop Secure cookies on plain http.
 app.config["SESSION_COOKIE_SECURE"] = os.environ.get("SESSION_COOKIE_SECURE", "").lower() in {"1", "true", "yes"}
+# Largest request accepted (camera frames are ~50-150 KB).
+app.config["MAX_CONTENT_LENGTH"] = 4 * 1024 * 1024
 Session(app)
+
+
+def env_flag(name):
+    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes"}
+
+
+# Behind a reverse proxy (Caddy, nginx), trust this many proxies' X-Forwarded-*
+# headers so the login lockout and audit log see real client addresses.
+TRUSTED_PROXIES = int(os.environ.get("TRUSTED_PROXIES", "0") or 0)
+if TRUSTED_PROXIES:
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=TRUSTED_PROXIES, x_proto=TRUSTED_PROXIES, x_host=TRUSTED_PROXIES)
+
+# "browser": kiosks and registration use the camera of the device showing the
+# page (needs HTTPS except on localhost). "server": the webcam of the computer
+# running the app, streamed to the page (the original behaviour).
+CAMERA_SOURCE = os.environ.get("CAMERA_SOURCE", "browser").strip().lower() or "browser"
+if CAMERA_SOURCE not in {"browser", "server"}:
+    raise RuntimeError("CAMERA_SOURCE must be 'browser' or 'server'")
+# Frames analysed at the same time across all kiosks; extra frames are told to retry.
+MAX_PARALLEL_ANALYSES = max(1, int(os.environ.get("MAX_PARALLEL_ANALYSES", "") or (os.cpu_count() or 2)))
+_analysis_slots = threading.BoundedSemaphore(MAX_PARALLEL_ANALYSES)
+# Largest frame side analysed; bigger frames are scaled down first.
+MAX_FRAME_SIDE = 1280
 
 # Registered encodings, cached in memory and reloaded after people change.
 gallery = FaceGallery()
@@ -117,6 +150,22 @@ def purge_expired_command():
     """Delete attendance and audit records older than the retention policy."""
     counts = privacy.purge_expired()
     click.echo(f"Deleted {counts['attendance']} attendance and {counts['audit']} audit records.")
+
+
+@app.cli.command("make-cert")
+@click.option("--host", "hosts", multiple=True,
+              help="Extra host name or IP address the certificate must cover (repeatable).")
+@click.option("--days", default=825, show_default=True, help="Validity in days.")
+@click.option("--out", "out_dir", default=None, help="Directory for cert.pem and key.pem [DATA_DIR/certs].")
+def make_cert_command(hosts, days, out_dir):
+    """Create a self-signed HTTPS certificate for serving kiosks on the local network."""
+    from tls import local_addresses, write_self_signed
+
+    out_dir = out_dir or os.path.join(data_dir(), "certs")
+    names = ["localhost", "127.0.0.1", *local_addresses(), *hosts]
+    cert, key = write_self_signed(out_dir, names, days)
+    click.echo(f"Certificate: {cert}\nPrivate key: {key}\nValid for: {', '.join(dict.fromkeys(names))}")
+    click.echo("Browsers will warn that it is self-signed; accept it once on each kiosk device.")
 
 
 faces_cli = click.Group("faces", help="Manage encryption of stored face encodings.")
@@ -205,15 +254,54 @@ def csrf_token():
 
 
 app.jinja_env.globals["csrf_token"] = csrf_token
+app.jinja_env.globals["camera_source"] = lambda: CAMERA_SOURCE
 
 
 @app.before_request
 def csrf_protect():
     if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
         expected = session.get("_csrf_token")
-        supplied = request.form.get("csrf_token", "")
+        # Forms send a field; the camera script sends a header with raw image bodies.
+        supplied = request.headers.get("X-CSRF-Token") or request.form.get("csrf_token", "")
         if not expected or not hmac.compare_digest(supplied, expected):
+            if request.path.startswith("/api/"):
+                return jsonify(error="expired", message="Reload the page and try again."), 400
             return apology("This form has expired. Go back, reload the page, and try again.", 400)
+
+
+@app.after_request
+def security_headers(response):
+    headers = response.headers
+    headers.setdefault("X-Content-Type-Options", "nosniff")
+    headers.setdefault("X-Frame-Options", "DENY")
+    headers.setdefault("Referrer-Policy", "same-origin")
+    headers.setdefault("Permissions-Policy", "camera=(self), microphone=(), geolocation=()")
+    headers.setdefault("Content-Security-Policy",
+                       "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; "
+                       "style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; "
+                       "script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; "
+                       "connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
+    if request.is_secure:
+        headers.setdefault("Strict-Transport-Security", "max-age=31536000")
+    return response
+
+
+@app.errorhandler(413)
+def too_large(error):
+    if request.path.startswith("/api/"):
+        return jsonify(error="too_large", message="The camera image is too large."), 413
+    return apology("That upload is too large.", 413)
+
+
+@app.route("/healthz")
+def healthz():
+    """Liveness probe for Docker or a load balancer: checks the database answers."""
+    try:
+        get_db().execute("SELECT 1")
+    except Exception:
+        app.logger.exception("Health check failed")
+        return jsonify(status="error"), 503
+    return jsonify(status="ok", schema=SCHEMA_VERSION)
 
 
 @app.template_filter("clock_time")
@@ -681,6 +769,85 @@ def attendance_status():
     if "time" in status:
         status["time"] = clock_time(status["time"])
     return jsonify(status)
+
+
+# ---------------------------------------------------------------- browser camera
+
+# One frame at a time per browser, so a slow analysis never runs twice in parallel
+# for the same kiosk state.
+_frame_locks = SessionRegistry(threading.Lock)
+FRAME_TYPES = {"image/jpeg", "image/png", "image/webp"}
+
+
+class FrameError(Exception):
+    def __init__(self, status, error, message):
+        super().__init__(message)
+        self.status, self.error, self.message = status, error, message
+
+
+def decode_frame():
+    """Decode the request body (one camera image) into a BGR array."""
+    if request.mimetype not in FRAME_TYPES:
+        raise FrameError(415, "unsupported", "Send a JPEG, PNG or WebP image.")
+    data = request.get_data(cache=False)
+    frame = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR) if data else None
+    if frame is None:
+        raise FrameError(400, "unreadable", "The camera image could not be read.")
+    height, width = frame.shape[:2]
+    scale = MAX_FRAME_SIDE / max(height, width)
+    if scale < 1:
+        frame = cv2.resize(frame, (int(width * scale), int(height * scale)), interpolation=cv2.INTER_AREA)
+    return frame
+
+
+def hex_color(bgr):
+    blue, green, red = bgr
+    return f"#{red:02x}{green:02x}{blue:02x}"
+
+
+def analyse_frame(token, make_processor):
+    """Run one uploaded frame through a processor. Returns (payload, status code)."""
+    lock = _frame_locks.get(token)
+    if not lock.acquire(blocking=False):
+        return {"error": "busy", "message": "Still analysing the previous image."}, 429
+    try:
+        frame = decode_frame()
+        if not _analysis_slots.acquire(timeout=2):
+            return {"error": "busy", "message": "The server is busy. Retrying."}, 503
+        try:
+            annotations = make_processor()(frame)
+        finally:
+            _analysis_slots.release()
+    except FrameError as error:
+        return {"error": error.error, "message": error.message}, error.status
+    finally:
+        lock.release()
+    height, width = frame.shape[:2]
+    return {"width": width, "height": height,
+            "faces": [{"box": list(a.location), "label": a.label, "color": hex_color(a.color)} for a in annotations]}, 200
+
+
+@app.route("/api/frames/attendance", methods=["POST"])
+def attendance_frame():
+    token = session_token("attendance_token")
+    kiosk = kiosks.get(token)
+    payload, code = analyse_frame(token, lambda: make_attendance_processor(gallery, kiosk))
+    status = kiosk.status()
+    if "time" in status:
+        status["time"] = clock_time(status["time"])
+    payload["status"] = status
+    return jsonify(payload), code
+
+
+@app.route("/api/frames/register", methods=["POST"])
+def register_frame():
+    if not session.get("admin"):
+        return jsonify(error="login", message="Log in again to continue registering."), 401
+    token = session_token("enroll_token")
+    enrollment = enrollments.get(token)
+    payload, code = analyse_frame(token, lambda: make_registration_processor(gallery, enrollment))
+    payload["status"] = enrollment.status()
+    return jsonify(payload), code
 
 
 @app.route("/attendance/done")

@@ -621,3 +621,9 @@ main .btn.btn-outline--danger { color: var(--clr-red); border-color: var(--clr-r
     .exception-form__note { grid-column: auto; }
     .dashboard__export { margin-left: 0; }
 }
+
+/* ---------- browser camera ---------- */
+.camera-live { position: relative; display: inline-block; width: 100%; max-width: 40rem; line-height: 0; }
+.camera-live__video { display: block; width: 100%; height: auto; transform: scaleX(-1); background: #0b0b0b; min-height: 12rem; }
+.camera-live__overlay { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+.kiosk .camera-error { margin: 1rem auto 0; max-width: 40rem; line-height: 1.5; }

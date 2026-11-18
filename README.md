@@ -1,10 +1,12 @@
 # AtTenDance
 
-AtTenDance is a Flask attendance app that uses a local webcam and face recognition to record check-ins. It stores face encodings in SQLite rather than camera images.
+AtTenDance is a Flask attendance app that uses face recognition to record check-ins. Kiosks use the camera of whatever device shows the check-in page (a laptop, tablet or phone), so one server can serve several kiosks. It stores face encodings in SQLite rather than camera images.
 
 ## Run locally
 
-Use Python 3.14. Dependencies are pinned in `requirements.txt` (`requirements-dev.txt` adds the test tools). `dlib` builds from source on most systems and needs CMake and a C++ compiler. The computer running Flask must have an available camera for registration and attendance recognition. The app opens that computer's webcam directly, not the browser's camera.
+Use Python 3.14. Dependencies are pinned in `requirements.txt` (`requirements-dev.txt` adds the test tools). `dlib` builds from source on most systems and needs CMake and a C++ compiler.
+
+By default the check-in and registration pages use the **browser's camera**: the device showing the page sends camera frames to the server, which recognizes faces and answers with boxes and status. Browsers only allow the camera on `https://` pages or on `http://localhost`, so on the computer running AtTenDance plain `flask run` works; other devices need HTTPS (see [Kiosks on other devices](#kiosks-on-other-devices)). Set `CAMERA_SOURCE=server` to use the webcam plugged into the server instead, as earlier versions did.
 
 ### One-time configuration
 
@@ -36,6 +38,7 @@ Add any of these to `.env`:
 
 | Setting | Default | Meaning |
 |---|---|---|
+| `CAMERA_SOURCE` | `browser` | `browser` uses the camera of the device showing the page; `server` uses the server's own webcam. |
 | `LIVENESS_MODE` | `blink` | `blink` asks each person to blink before a check-in is recorded, so a photo cannot check in. `challenge` also asks for a randomly chosen head turn, which a pre-recorded video cannot anticipate. `off` disables the check. |
 | `LIVENESS_CAMERA_MIRRORED` | off | Set to `1` if your camera already mirrors its image and "turn left" is being detected as right. |
 | `FACE_ENCRYPTION_KEY` | none | Encrypts stored face encodings. See below. |
@@ -75,7 +78,47 @@ python -m flask --app app run
 
 You do not need to export the password or session secret each time. Open <http://127.0.0.1:5000/>. The public landing page lets registered people open the attendance camera without logging in. Use **Administrator login**, or open <http://127.0.0.1:5000/login>, and enter the password saved in `.env`; no username is required. If `ADMIN_PASSWORD` is not set, admin login explains the missing setup. Stop the server with `Ctrl+C`.
 
-If the camera cannot be opened, check that it is connected, accessible to the computer running Flask, and available for use. You can still explore the interface without a working camera.
+If the camera cannot be opened, the page says why: access blocked (allow the camera for the site in the browser settings), no camera found, the camera in use by another app, or a page that is not on HTTPS. With `CAMERA_SOURCE=server`, check that the webcam is connected to the computer running Flask. You can still explore the interface without a working camera.
+
+## Kiosks on other devices
+
+Use a production server and HTTPS so tablets, phones or other computers on the network can open the check-in page with their own camera.
+
+### Without Docker
+
+```bash
+source .venv/bin/activate
+python -m flask --app app make-cert            # self-signed certificate for localhost and this computer's LAN address
+TLS_CERT=certs/cert.pem TLS_KEY=certs/key.pem gunicorn -c gunicorn.conf.py app:app
+```
+
+Then open `https://<this computer's address>:8000/attendance` on each kiosk device and accept the certificate warning once. `make-cert` prints the addresses it covers; add others with `--host name-or-ip`. Gunicorn loads `.env` itself, and turns on secure cookies when serving HTTPS.
+
+AtTenDance keeps kiosk state and the face cache in memory, so it runs as **one** Gunicorn worker process with several threads (`THREADS`, default 8). Face analysis is CPU-bound: `MAX_PARALLEL_ANALYSES` (default: the number of CPU cores) caps how many frames are analysed at once, and kiosks back off briefly when the server is busy. Expect each analysis to take 0.1–0.3 s per frame on a typical laptop CPU.
+
+### Docker
+
+> The Docker files were written without Docker available and have not been built yet. Please report anything that needs fixing.
+
+`docker-compose.yml` runs the app behind [Caddy](https://caddyserver.com/), which provides HTTPS automatically:
+
+```bash
+SITE_ADDRESS=attendance.example.org docker compose up -d --build   # a domain name: trusted certificate
+SITE_ADDRESS=192.168.1.20 docker compose up -d --build             # a LAN address: Caddy's local CA
+```
+
+The first build compiles `dlib` and takes several minutes. Configuration comes from `.env` as usual. The database, sessions and certificates live in the `attendance-data` volume (`DATA_DIR=/data`). To bring an existing database, copy `attendance.db` into the volume before the first start, for example `docker compose create app && docker compose cp attendance.db app:/data/attendance.db`, then make it writable by the container user (uid 10001). `GET /healthz` reports whether the app and its database respond.
+
+### Server settings
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `DATA_DIR` | project folder | Where `attendance.db`, `flask_session/` and `certs/` live. |
+| `BIND` | `0.0.0.0:8000` | Gunicorn listen address. |
+| `THREADS` | `8` | Gunicorn threads (requests served at once). |
+| `TLS_CERT`, `TLS_KEY` | none | Serve HTTPS directly from Gunicorn. |
+| `TRUSTED_PROXIES` | `0` | Number of reverse proxies in front of the app whose `X-Forwarded-*` headers to trust (1 behind Caddy or nginx). Without it, every request seems to come from the proxy, so one person's failed logins would lock everyone out. |
+| `MAX_PARALLEL_ANALYSES` | CPU count | Frames analysed at the same time across all kiosks. |
 
 ## Tests
 
