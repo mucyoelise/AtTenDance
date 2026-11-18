@@ -4,6 +4,7 @@
 
 {% block main %}
 <form method="post" class="form-card text-start">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
   <h3 class="form-title">Edit person</h3>
 
   <div class="mb-3">

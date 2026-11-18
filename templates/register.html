@@ -4,6 +4,7 @@
 
 {% block main %}
 <form class="register-card" action="{{ url_for('register') }}" method="post">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
   <h3 class="form-title">Register a person</h3>
 
   <div class="register-grid">

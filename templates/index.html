@@ -41,7 +41,7 @@
               <td>{{ attendee.last_name }}</td>
               <td>{{ attendee.first_name }}</td>
               <td>{{ attendee.contact or '—' }}</td>
-              <td>{{ attendee.time }}</td>
+              <td>{{ attendee.time|clock_time }}</td>
             </tr>
           {% endfor %}
         </tbody>
