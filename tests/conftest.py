@@ -12,6 +12,10 @@ _original_cwd = os.getcwd()
 os.chdir(_session_dir)
 os.environ["ATTENDANCE_DB"] = os.path.join(_session_dir, "unused.db")
 os.environ["ADMIN_PASSWORD"] = "correct horse battery staple"
+# Tests set these themselves; ignore any values from the developer's shell.
+for _name in ("FACE_ENCRYPTION_KEY", "LIVENESS_MODE", "LIVENESS_CAMERA_MIRRORED",
+              "ATTENDANCE_RETENTION_DAYS", "AUDIT_RETENTION_DAYS"):
+    os.environ.pop(_name, None)
 
 import app as app_module  # noqa: E402
 import database  # noqa: E402

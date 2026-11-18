@@ -14,10 +14,14 @@ from flask import (Flask, Response, flash, jsonify, redirect, render_template,
 from flask_session import Session
 
 import cv2
-from database import encode_face, get_db, init_db
+import privacy
+from database import (decode_face, encode_face, encryption_enabled, get_db,
+                      init_db, is_encrypted)
+from liveness import challenge_factory
 from myfunctions import VideoCamera, apology
+from privacy import audit
 from recognition import (ENROLL_MIN_SAMPLES, Enrollment, FaceGallery, KioskState,
-                         SessionRegistry, make_attendance_processor,
+                         SessionRegistry, display_name, make_attendance_processor,
                          make_registration_processor)
 
 
@@ -53,8 +57,25 @@ def record_attendance(person_id):
     return stored[0]["time"], False
 
 
+# Liveness: "off", "blink" (default) or "challenge" (blink plus a random head turn).
+LIVENESS_MODE = os.environ.get("LIVENESS_MODE", "blink").strip().lower() or "blink"
+LIVENESS_CHALLENGES = challenge_factory(LIVENESS_MODE)
+# Set if the camera already mirrors its image, so "turn left" is checked the right way round.
+LIVENESS_CAMERA_MIRRORED = os.environ.get("LIVENESS_CAMERA_MIRRORED", "").lower() in {"1", "true", "yes"}
+privacy.retention_policy()  # fail at startup on an invalid retention setting
+
+
+def liveness_failed(person_id):
+    audit("liveness_failed", "kiosk", person_id=person_id, details={"mode": LIVENESS_MODE})
+
+
+def new_kiosk():
+    return KioskState(record_attendance, challenges=LIVENESS_CHALLENGES,
+                      on_liveness_failed=liveness_failed, mirrored=LIVENESS_CAMERA_MIRRORED)
+
+
 # Per-browser state, keyed by a random token kept in the Flask session.
-kiosks = SessionRegistry(lambda: KioskState(record_attendance))
+kiosks = SessionRegistry(new_kiosk)
 enrollments = SessionRegistry(Enrollment)
 
 
@@ -72,6 +93,14 @@ _login_failures = {}
 _login_lock = threading.Lock()
 
 
+def log_event(action, person_id=None, **details):
+    """Audit an action taken in the current request."""
+    audit(action, "admin" if session.get("admin") else "public", person_id=person_id,
+          details=details or None, ip=request.remote_addr)
+
+
+# ---------------------------------------------------------------- command line
+
 @app.cli.command("init-db")
 def init_db_command():
     """Create the database, or upgrade an older one (a backup is made first)."""
@@ -80,6 +109,88 @@ def init_db_command():
         click.echo(f"Database upgraded. The previous file was backed up to {backup}")
     else:
         click.echo("Database is ready.")
+
+
+@app.cli.command("purge-expired")
+def purge_expired_command():
+    """Delete attendance and audit records older than the retention policy."""
+    counts = privacy.purge_expired()
+    click.echo(f"Deleted {counts['attendance']} attendance and {counts['audit']} audit records.")
+
+
+faces_cli = click.Group("faces", help="Manage encryption of stored face encodings.")
+app.cli.add_command(faces_cli)
+
+
+@faces_cli.command("generate-key")
+def faces_generate_key():
+    """Print a new FACE_ENCRYPTION_KEY value."""
+    from cryptography.fernet import Fernet
+
+    click.echo(Fernet.generate_key().decode())
+
+
+def _rewrite_faces(encrypt):
+    db = get_db()
+    changed = 0
+    for row in db.execute("SELECT id, encoding FROM face_encodings"):
+        if is_encrypted(row["encoding"]) == encrypt:
+            continue
+        db.execute("UPDATE face_encodings SET encoding = ? WHERE id = ?",
+                   encode_face(decode_face(row["encoding"]), encrypt=encrypt), row["id"])
+        changed += 1
+    gallery.invalidate()
+    return changed
+
+
+@faces_cli.command("encrypt")
+def faces_encrypt():
+    """Encrypt every stored face encoding with FACE_ENCRYPTION_KEY."""
+    if not encryption_enabled():
+        raise click.ClickException("Set FACE_ENCRYPTION_KEY first (see `faces generate-key`).")
+    changed = _rewrite_faces(encrypt=True)
+    audit("faces_encrypted", "cli", details={"rows": changed})
+    click.echo(f"Encrypted {changed} face encodings.")
+
+
+@faces_cli.command("decrypt")
+def faces_decrypt():
+    """Store every face encoding unencrypted (needs the current key)."""
+    changed = _rewrite_faces(encrypt=False)
+    audit("faces_decrypted", "cli", details={"rows": changed})
+    click.echo(f"Decrypted {changed} face encodings. You can now remove FACE_ENCRYPTION_KEY.")
+
+
+@faces_cli.command("status")
+def faces_status():
+    """Show how many face encodings are encrypted."""
+    rows = get_db().execute("SELECT encoding FROM face_encodings")
+    encrypted = sum(is_encrypted(r["encoding"]) for r in rows)
+    click.echo(f"{encrypted} of {len(rows)} face encodings are encrypted. "
+               f"FACE_ENCRYPTION_KEY is {'set' if encryption_enabled() else 'not set'}.")
+
+
+# ---------------------------------------------------------------- retention
+
+_last_purge = None
+_purge_lock = threading.Lock()
+
+
+@app.before_request
+def purge_daily():
+    """Apply the retention policy once per day per process."""
+    global _last_purge
+    today = date.today()
+    if _last_purge == today:
+        return
+    with _purge_lock:
+        if _last_purge == today:
+            return
+        _last_purge = today
+    try:
+        privacy.purge_expired(today)
+    except Exception:
+        app.logger.exception("Retention purge failed")
 
 
 # ---------------------------------------------------------------- CSRF
@@ -151,18 +262,25 @@ def login():
                 _login_failures.pop(client, None)
             session.clear()
             session["admin"] = True
+            log_event("login")
             destination = request.args.get("next", "")
             if not destination.startswith("/") or destination.startswith("//"):
                 destination = url_for("admin_home")
             return redirect(destination)
         with _login_lock:
-            _login_failures.setdefault(client, []).append(clock.monotonic())
+            failures = _login_failures.setdefault(client, [])
+            failures.append(clock.monotonic())
+            locked = len(failures) == LOGIN_MAX_FAILURES
+        log_event("login_failed")
+        if locked:
+            log_event("login_locked", minutes=LOGIN_WINDOW_SECONDS // 60)
         flash("That password was not correct.", "danger")
     return render_template("login.html", setup_required=False)
 
 
 @app.route("/logout", methods=["POST"])
 def logout():
+    log_event("logout")
     session.clear()
     return redirect(url_for("login"))
 
@@ -192,7 +310,12 @@ def admin_home():
 @app.route("/known")
 @login_required
 def known():
-    return render_template("list.html", people=get_db().execute("SELECT id, first_name, last_name, contact FROM people ORDER BY last_name, first_name"), date=date.today())
+    people = get_db().execute(
+        "SELECT people.id, first_name, last_name, contact, "
+        "(SELECT given_at FROM consents WHERE consents.person_id = people.id ORDER BY id DESC LIMIT 1) AS consent_at, "
+        "(SELECT COUNT(*) FROM face_encodings WHERE face_encodings.person_id = people.id) AS samples "
+        "FROM people ORDER BY last_name, first_name")
+    return render_template("list.html", people=people, date=date.today())
 
 
 @app.route("/attendance.csv")
@@ -205,6 +328,7 @@ def export_attendance():
     writer.writerow(["First name", "Last name", "Phone number", "Date", "Time"])
     for row in rows:
         writer.writerow([row["first_name"], row["last_name"], row["contact"], row["date"], clock_time(row["time"])])
+    log_event("attendance_exported", date=selected.isoformat(), rows=len(rows))
     return Response(output.getvalue(), mimetype="text/csv", headers={"Content-Disposition": f"attachment; filename=attendance-{selected.isoformat()}.csv"})
 
 
@@ -226,6 +350,11 @@ def edit_person(person_id):
             return render_template("edit.html", person=person[0])
         get_db().execute("UPDATE people SET first_name = ?, last_name = ?, contact = ? WHERE id = ?", first, last, contact or None, person_id)
         gallery.invalidate()
+        old = person[0]
+        changed = [field for field, value in (("first_name", first), ("last_name", last), ("contact", contact or None))
+                   if old[field] != value]
+        if changed:
+            log_event("person_updated", person_id, fields=changed)
         flash("Person details updated.")
         return redirect(url_for("known"))
     return render_template("edit.html", person=person[0])
@@ -239,16 +368,41 @@ def remove():
         person_id = request.form.get("person_id", type=int)
         if not person_id:
             return apology("Choose a person to remove.")
-        if not db.execute("SELECT id FROM people WHERE id = ?", person_id):
+        found = db.execute("SELECT first_name, last_name FROM people WHERE id = ?", person_id)
+        if not found:
             return apology("We couldn't find that person.", 404)
         # ON DELETE CASCADE also covers these; deleting explicitly keeps intent obvious.
         db.execute("DELETE FROM attendance WHERE person_id = ?", person_id)
         db.execute("DELETE FROM face_encodings WHERE person_id = ?", person_id)
         db.execute("DELETE FROM people WHERE id = ?", person_id)
         gallery.invalidate()
+        log_event("person_removed", person_id, name=display_name(found[0]["first_name"], found[0]["last_name"]))
         flash("Person and attendance history removed.")
         return redirect(url_for("known"))
     return render_template("remove.html", people=db.execute("SELECT id, first_name, last_name FROM people ORDER BY last_name, first_name"))
+
+
+@app.route("/privacy")
+@login_required
+def privacy_page():
+    action = request.args.get("action") or None
+    if action not in privacy.AUDIT_ACTIONS:
+        action = None
+    db = get_db()
+    encodings = db.execute("SELECT encoding FROM face_encodings")
+    summary = {
+        "people": db.execute("SELECT COUNT(*) AS n FROM people")[0]["n"],
+        "without_consent": db.execute(
+            "SELECT COUNT(*) AS n FROM people WHERE id NOT IN (SELECT person_id FROM consents)")[0]["n"],
+        "encodings": len(encodings),
+        "encrypted": sum(is_encrypted(r["encoding"]) for r in encodings),
+        "key_set": encryption_enabled(),
+        "liveness": LIVENESS_MODE,
+        "retention": privacy.retention_policy(),
+        "consent_version": privacy.CONSENT_VERSION,
+    }
+    return render_template("privacy.html", entries=privacy.audit_entries(action), actions=privacy.AUDIT_ACTIONS,
+                           selected_action=action, summary=summary)
 
 
 @app.route("/register", methods=["GET", "POST"])
@@ -257,19 +411,19 @@ def register():
     if request.method == "GET":
         # A fresh visit starts a fresh capture; re-rendering after a form error keeps the samples.
         enrollments.get(session_token("enroll_token")).reset()
-        return render_template("register.html", form={})
+        return render_template("register.html", form={}, consent=privacy)
 
     form = {key: request.form.get(key, "").strip() for key in ("f_name", "l_name", "contact")}
 
     def retry(message):
         flash(message, "danger")
-        return render_template("register.html", form=form)
+        return render_template("register.html", form=form, consent=privacy)
 
     if not form["f_name"] or not form["l_name"]:
         return retry("First and last name are required.")
     if not form["contact"] or not form["contact"].isdigit():
         return retry("Enter a phone number using digits only.")
-    if request.form.get("consent") != "yes":
+    if request.form.get("consent") != "yes" or request.form.get("consent_version") != privacy.CONSENT_VERSION:
         return retry("Consent is required before registering face data.")
     token = session.get("enroll_token")
     enrollment = enrollments.get(token, create=False) if token else None
@@ -285,14 +439,19 @@ def register():
     try:
         person_id = db.execute("INSERT INTO people (first_name, last_name, contact) VALUES (?, ?, ?)",
                                form["f_name"], form["l_name"], form["contact"])
-        for sample in enrollment.samples():
+        samples = enrollment.samples()
+        for sample in samples:
             db.execute("INSERT INTO face_encodings (person_id, encoding, created_at) VALUES (?, ?, ?)",
                        person_id, encode_face(sample), captured_at)
+        privacy.record_consent(db, person_id)
         db.execute("COMMIT")
     except Exception:
         db.execute("ROLLBACK")
         raise
     gallery.invalidate()
+    log_event("person_registered", person_id, name=display_name(form["f_name"], form["l_name"]),
+              samples=len(samples), consent_version=privacy.CONSENT_VERSION,
+              encrypted=encryption_enabled())
     enrollments.discard(token)
     session.pop("enroll_token", None)
     flash("Registration completed.")

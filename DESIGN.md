@@ -47,3 +47,26 @@ Admin login uses a single password without a username. After 5 failed attempts f
 The `/admin` page filters attendance by date, defaulting to today. Its query joins `attendance.person_id` to `people.id` and selects each attendee's first name, last name, current contact number, and check-in time. `templates/index.html` renders the phone number alongside the names and time, using a dash when no contact is available.
 
 The protected `/attendance.csv` route uses the same date filter and includes the columns `First name`, `Last name`, `Phone number`, `Date`, and `Time`. Both views read `people.contact` directly; attendance rows do not store a historical copy of the phone number. Editing a person's contact therefore changes the number displayed for their previous check-ins and in subsequent exports. Adding phone numbers to these views requires no database schema change.
+
+## Liveness
+
+`liveness.py` holds the checks; `KioskState` in `recognition.py` runs them. With `LIVENESS_MODE` set to `blink` or `challenge`, a kiosk handles one face at a time (two faces show "One person at a time"). Once a person has been recognized in `CONFIRM_FRAMES` consecutive frames, the kiosk follows that face by its position: the next frames continue the same check as long as the face box overlaps the previous one by at least 30% and is not recognized as somebody else. A blink or head turn can briefly make the match uncertain, so the identity is not re-checked frame by frame. The check restarts if the face is missing for more than 1.5 seconds.
+
+The processor computes the 68 face landmarks (about 1.5 ms) only when exactly one face is visible:
+
+- **Blink.** The eye aspect ratio of the six points of each eye is about 0.3 when open and near 0 when shut. Since only a few frames per second are analysed, a blink is detected relative to the median of the person's own recent open-eye ratios: closed below 75% of that baseline, reopened above 90%. At least two open frames are needed first.
+- **Head turn** (`challenge` mode, side chosen at random with `SystemRandom`). Yaw is the horizontal offset of the nose tip from the midpoint between the eyes, divided by the eye distance. A turn counts at 0.25 in the requested direction. In an unmirrored image, turning to one's own left moves the nose towards the image's right; set `LIVENESS_CAMERA_MIRRORED` for cameras that mirror.
+
+A challenge not finished within 10 seconds is logged as `liveness_failed` and restarts with a new random challenge. These are active checks: they stop photos and replayed recordings. A passive anti-spoofing model (detecting screens, paper and masks in a single frame) is not included.
+
+## Privacy records
+
+`privacy.py` holds the consent text and its version. The register form sends the version it showed; a mismatch (the text changed while the form was open) is refused. Each registration stores the version, a SHA-256 of the exact text, and the time in `consents`, in the same transaction as the person and their encodings.
+
+`audit()` appends to `audit_log`: time, actor (`admin`, `public`, `kiosk`, `system` or `cli`), action, person id, JSON details and client address. Details are kept minimal: a short name such as "Elise M.", which fields changed but not their values, never phone numbers or encodings. `person_id` is not a foreign key, so the record of a removal outlives the person. A failure to write an audit event is logged but never fails the request. Repeated failed logins are bounded by the lockout: at most 5 `login_failed` events and one `login_locked` per address per 15 minutes.
+
+`purge_expired()` applies `ATTENDANCE_RETENTION_DAYS` and `AUDIT_RETENTION_DAYS`. A `before_request` hook runs it on the first request of each day in each process; `flask purge-expired` runs it on demand. A purge that deletes anything is itself audited.
+
+## Encryption at rest
+
+When `FACE_ENCRYPTION_KEY` is set, `encode_face()` stores `ATE1:` followed by a Fernet token (AES-128-CBC with HMAC-SHA256, from the `cryptography` package). `decode_face()` reads both forms, so `flask faces encrypt` and `faces decrypt` can convert rows one at a time. `get_db()` decrypts one encrypted row at startup and stops with a clear message if the key is missing or wrong; otherwise the kiosk would silently recognize nobody. The key protects encodings in database files and backups; it does not protect names, phone numbers or attendance, and anyone who can read `.env` on the server can read the encodings.

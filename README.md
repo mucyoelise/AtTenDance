@@ -30,6 +30,30 @@ python -c 'import secrets; print(secrets.token_hex(32))'
 
 Set `SESSION_COOKIE_SECURE=1` as well if the app is served over HTTPS. Keep `.env` private. It is excluded from Git by `.gitignore`, so a new checkout needs its own configuration. Flask loads it automatically when started through the Flask CLI with `python-dotenv` installed. Restart Flask after changing these values.
 
+### Optional settings
+
+Add any of these to `.env`:
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `LIVENESS_MODE` | `blink` | `blink` asks each person to blink before a check-in is recorded, so a photo cannot check in. `challenge` also asks for a randomly chosen head turn, which a pre-recorded video cannot anticipate. `off` disables the check. |
+| `LIVENESS_CAMERA_MIRRORED` | off | Set to `1` if your camera already mirrors its image and "turn left" is being detected as right. |
+| `FACE_ENCRYPTION_KEY` | none | Encrypts stored face encodings. See below. |
+| `ATTENDANCE_RETENTION_DAYS` | keep forever | Delete check-ins older than this many days. |
+| `AUDIT_RETENTION_DAYS` | `365` | Delete audit-log events older than this many days; `never` keeps them. |
+
+Expired records are deleted once a day while the app runs, or on demand with `python -m flask --app app purge-expired`.
+
+### Encrypting face data
+
+```bash
+python -m flask --app app faces generate-key     # paste the output into .env as FACE_ENCRYPTION_KEY=...
+python -m flask --app app faces encrypt          # encrypt the encodings already stored
+python -m flask --app app faces status
+```
+
+New registrations are encrypted automatically while the key is set. **Keep a copy of the key somewhere safe and separate from the database: without it, nobody can be recognized and everyone must register again.** The app refuses to start if the database holds encrypted encodings that the configured key cannot read. To stop encrypting, run `faces decrypt` with the current key, then remove it. To change keys, decrypt with the old key, set the new one, and encrypt again.
+
 ### Database
 
 The app creates `attendance.db` automatically on first use. To create it ahead of time, or to upgrade a database from an older version of the app, run:
@@ -71,7 +95,10 @@ The tests use a temporary database and do not need a camera.
 - A person can be edited, or removed together with their attendance history.
 - Registration requires explicit consent and a single face in view. The camera captures 3 to 5 face samples from slightly different angles, guided by prompts under the preview, and rejects samples that are too small, dark, bright or blurry. A face that is already registered cannot be registered again.
 - The attendance kiosk confirms a check-in automatically once the same person is recognized in 3 consecutive analyzed frames, then shows "Welcome, Elise M.! You are checked in at 08:15 AM." Faces that are only a near match are asked to hold still instead of being recorded.
+- Before recording a check-in, the kiosk asks the recognized person to blink (and, in `challenge` mode, to turn their head to a randomly chosen side), so a printed photo or a still image on a phone cannot check in. Only one person is checked at a time. Failed attempts are recorded in the audit log.
+- Registration records which version of the consent text the person agreed to and when. Known People shows the consent date and the number of stored face samples.
+- The **Privacy** page shows the encryption, liveness and retention settings, and an audit log of logins, changes to people, exports, failed liveness checks and retention clean-ups.
 - A unique database constraint prevents multiple attendance records for one person on one day.
 - Forms are protected against cross-site request forgery, and admin login is locked for 15 minutes after 5 failed attempts from the same address.
 
-Face encodings are sensitive biometric data. Register people only with their informed consent, restrict access to the machine and database file, and remove a person's profile when they withdraw consent. This local app does not encrypt its SQLite database or provide a multi-user camera service.
+Face encodings are sensitive biometric data. Register people only with their informed consent, restrict access to the machine and database file, and remove a person's profile when they withdraw consent. Face encodings can be encrypted (see above); names, phone numbers and attendance are not, so still restrict access to the database file. This local app does not provide a multi-user camera service. Liveness checks stop photos and replayed videos, not every attack: a determined attacker with a realistic mask or a live video feed responding to the prompts could still pass, so keep the kiosk supervised where attendance matters.
