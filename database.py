@@ -9,7 +9,7 @@ from datetime import datetime
 
 import numpy as np
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 SCHEMA_PATH = os.path.join(BASE_DIR, "schema.sql")
 ENCODING_DTYPE = np.dtype("<f8")
@@ -111,28 +111,60 @@ def _legacy_contact(value):
     return str(value)
 
 
-def _create_schema(conn):
-    """Run schema.sql statement by statement inside the caller's transaction.
+# Schema version 1, frozen so the legacy upgrade always produces the same
+# starting point. schema.sql always describes the latest version.
+_V1_SCHEMA = """
+-- AtTenDance schema, version 1 (tracked in PRAGMA user_version).
+-- Apply with `flask --app app init-db`. The app also applies it on startup.
+
+CREATE TABLE IF NOT EXISTS people (
+    id INTEGER PRIMARY KEY,
+    first_name TEXT NOT NULL,
+    last_name TEXT NOT NULL,
+    -- Stored as text so leading zeros (e.g. 078...) are preserved.
+    contact TEXT,
+    -- 128 little-endian float64 values (1024 bytes), never pickle.
+    face_encoding BLOB NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS attendance (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    person_id INTEGER NOT NULL REFERENCES people(id) ON DELETE CASCADE,
+    -- ISO date, YYYY-MM-DD.
+    date TEXT NOT NULL,
+    -- 24-hour ISO time, HH:MM:SS, so ORDER BY sorts chronologically.
+    time TEXT NOT NULL,
+    UNIQUE (person_id, date)
+);
+"""
+
+
+def _run_statements(conn, sql_text):
+    """Run SQL statements one at a time inside the caller's transaction.
 
     (executescript would COMMIT the open transaction first.)
     """
     pending = ""
-    with open(SCHEMA_PATH, encoding="utf-8") as schema:
-        for line in schema:
-            pending += line
-            if sqlite3.complete_statement(pending):
-                conn.execute(pending)
-                pending = ""
+    for line in sql_text.splitlines(keepends=True):
+        pending += line
+        if sqlite3.complete_statement(pending):
+            conn.execute(pending)
+            pending = ""
     leftover = [line for line in pending.splitlines() if line.strip() and not line.strip().startswith("--")]
     if leftover:
-        raise ValueError("schema.sql ends with an incomplete statement")
+        raise ValueError("SQL ends with an incomplete statement")
+
+
+def _create_schema(conn):
+    with open(SCHEMA_PATH, encoding="utf-8") as schema:
+        _run_statements(conn, schema.read())
 
 
 def _tables(conn):
     return {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
 
 
-def _migrate_legacy(conn):
+def _migrate_legacy_to_v1(conn):
     """Rebuild the original Codex-era tables into schema version 1."""
     people = conn.execute("SELECT id, first_name, last_name, contact, face_id FROM people").fetchall()
     # Keep the earliest record per person/day, as the old runtime index did.
@@ -145,7 +177,7 @@ def _migrate_legacy(conn):
     conn.execute("ALTER TABLE people RENAME TO legacy_people")
     conn.execute("ALTER TABLE attendance RENAME TO legacy_attendance")
     conn.execute("DROP INDEX IF EXISTS one_attendance_per_day")
-    _create_schema(conn)
+    _run_statements(conn, _V1_SCHEMA)
 
     conn.executemany(
         "INSERT INTO people (id, first_name, last_name, contact, face_encoding) VALUES (?, ?, ?, ?, ?)",
@@ -161,8 +193,41 @@ def _migrate_legacy(conn):
     conn.execute("DROP TABLE legacy_people")
 
 
+def _migrate_v1_to_v2(conn):
+    """Move each person's single encoding into face_encodings (several per person).
+
+    people is rebuilt rather than using DROP COLUMN, which fails on table
+    definitions containing comments (as the v1 schema does).
+    """
+    conn.execute("""
+        CREATE TABLE people_v2 (
+            id INTEGER PRIMARY KEY,
+            first_name TEXT NOT NULL,
+            last_name TEXT NOT NULL,
+            contact TEXT
+        )""")
+    conn.execute("INSERT INTO people_v2 (id, first_name, last_name, contact) "
+                 "SELECT id, first_name, last_name, contact FROM people")
+    _create_schema(conn)  # IF NOT EXISTS: only adds face_encodings and its index
+    conn.execute(
+        "INSERT INTO face_encodings (person_id, encoding, created_at) "
+        "SELECT id, face_encoding, ? FROM people",
+        (datetime.now().isoformat(timespec="seconds"),),
+    )
+    # Foreign keys are off during migrations, so dropping people leaves the
+    # attendance and face_encodings rows (and their REFERENCES people) intact.
+    conn.execute("DROP TABLE people")
+    conn.execute("ALTER TABLE people_v2 RENAME TO people")
+    problems = conn.execute("PRAGMA foreign_key_check").fetchall()
+    if problems:
+        raise RuntimeError(f"Foreign key problems after upgrade: {problems[:5]}")
+
+
+_MIGRATIONS = {0: _migrate_legacy_to_v1, 1: _migrate_v1_to_v2}
+
+
 def init_db(path=None):
-    """Create or upgrade the database. Returns the backup path if a migration ran."""
+    """Create or upgrade the database. Returns the backup path if an upgrade ran."""
     path = path or database_path()
     backup = None
     conn = sqlite3.connect(path, isolation_level=None)
@@ -173,8 +238,8 @@ def init_db(path=None):
         if version > SCHEMA_VERSION:
             raise RuntimeError(f"{path} uses schema version {version}; this app supports {SCHEMA_VERSION}")
 
-        legacy = "people" in _tables(conn)
-        if legacy:
+        existing = "people" in _tables(conn)
+        if existing:
             conn.close()
             backup = f"{path}.bak-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
             shutil.copy2(path, backup)
@@ -183,8 +248,9 @@ def init_db(path=None):
         conn.execute("PRAGMA foreign_keys = OFF")
         conn.execute("BEGIN IMMEDIATE")
         try:
-            if legacy:
-                _migrate_legacy(conn)
+            if existing:
+                for step in range(version, SCHEMA_VERSION):
+                    _MIGRATIONS[step](conn)
             else:
                 _create_schema(conn)
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")

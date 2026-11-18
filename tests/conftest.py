@@ -26,10 +26,10 @@ def fresh_state(tmp_path, monkeypatch):
     """Give every test its own empty database and clean in-memory state."""
     monkeypatch.setenv("ATTENDANCE_DB", str(tmp_path / "attendance.db"))
     monkeypatch.setattr(database, "_db", None)
-    monkeypatch.setattr(app_module, "new_face_id", None)
-    monkeypatch.setattr(app_module, "is_known", False)
+    app_module.gallery.invalidate()
+    app_module.kiosks.clear()
+    app_module.enrollments.clear()
     app_module._login_failures.clear()
-    app_module.attendance_confirmations.clear()
     yield
 
 
@@ -63,8 +63,10 @@ def fake_encoding(seed):
     return np.random.default_rng(seed).normal(0, 0.1, 128)
 
 
-def add_person(db, first, last, contact, encoding):
-    return db.execute(
-        "INSERT INTO people (first_name, last_name, contact, face_encoding) VALUES (?, ?, ?, ?)",
-        first, last, contact, database.encode_face(encoding),
-    )
+def add_person(db, first, last, contact, *encodings):
+    person_id = db.execute("INSERT INTO people (first_name, last_name, contact) VALUES (?, ?, ?)",
+                           first, last, contact)
+    for encoding in encodings:
+        db.execute("INSERT INTO face_encodings (person_id, encoding, created_at) VALUES (?, ?, ?)",
+                   person_id, database.encode_face(encoding), "2026-11-18T08:00:00")
+    return person_id

@@ -5,12 +5,48 @@
 {% endblock %}
 
 {% block main %}
-        <div>If your name appears, attendance is recorded once for today.</div>
-        <div class="camera">
-        <img src="{{ url_for('video_feed', mode='attendance') }}" height="40%" width="60%"
-         class="webcam attendance" onerror="this.hidden=true; document.getElementById('camera-error').hidden=false;"/>
-        </div>        
-        <p id="camera-error" hidden>The camera could not start. Check that it is connected and available to the computer running AtTenDance.</p>
-        <a class="btn btn-primary" href="{{ url_for('attendance_done') }}">Done</a>
+<div class="kiosk">
+  <div class="camera">
+    <img src="{{ url_for('video_feed', mode='attendance') }}" alt="Live camera view for check-in"
+         class="webcam attendance"
+         onerror="this.hidden=true; document.getElementById('camera-error').hidden=false;">
+  </div>
+  <p id="camera-error" hidden>The camera could not start. Check that it is connected and available to the computer running AtTenDance.</p>
 
+  <div id="kiosk-status" class="kiosk-status" data-state="idle" role="status" aria-live="polite">
+    Look at the camera to check in. Attendance is recorded once per day.
+  </div>
+
+  <a class="btn btn-primary" href="{{ url_for('attendance_done') }}">Done</a>
+</div>
+
+<script>
+(() => {
+  const box = document.getElementById("kiosk-status");
+  const messages = {
+    idle: "Look at the camera to check in. Attendance is recorded once per day.",
+    checking: "Recognizing… please hold still.",
+    uncertain: "Not sure yet. Face the camera directly or move a little closer.",
+    unknown: "We don’t recognize this face. If you are not registered, please contact the administrator.",
+  };
+  function show(status) {
+    let text = messages[status.state] || messages.idle;
+    if (status.state === "confirmed") {
+      text = status.already
+        ? `${status.name}, you are already checked in today (${status.time}).`
+        : `Welcome, ${status.name}! You are checked in at ${status.time}.`;
+    }
+    if (box.textContent !== text) box.textContent = text;
+    box.dataset.state = status.state;
+  }
+  async function poll() {
+    try {
+      const response = await fetch("{{ url_for('attendance_status') }}", {cache: "no-store"});
+      if (response.ok) show(await response.json());
+    } catch (_) { /* keep the last message; retry below */ }
+    setTimeout(poll, 700);
+  }
+  poll();
+})();
+</script>
 {% endblock %}

@@ -1,5 +1,8 @@
+import numpy as np
+
 import app as app_module
 import database
+import recognition
 from conftest import PASSWORD, add_person, csrf_from, fake_encoding
 
 
@@ -126,25 +129,114 @@ def register_form(admin, **overrides):
     return admin.post("/register", data=data)
 
 
-def test_register_requires_consent_and_face(admin):
+def start_enrollment(admin, *encodings):
+    """Open the register page and feed samples into this browser's enrollment."""
+    admin.get("/register")
+    with admin.session_transaction() as sess:
+        token = sess["enroll_token"]
+    enrollment = app_module.enrollments.get(token)
+    for i, enc in enumerate(encodings):
+        enrollment.offer(1, encoding=enc, existing=None, now=1000 + i)
+    return enrollment
+
+
+def distinct(n, seed=7):
+    base = fake_encoding(seed)
+    return [base + np.eye(128)[i] * 0.1 for i in range(n)]
+
+
+def test_register_requires_consent_and_samples(admin):
+    start_enrollment(admin)
     assert "Consent is required" in register_form(admin, consent="").get_data(as_text=True)
-    assert "No face detected" in register_form(admin).get_data(as_text=True)
+    html = register_form(admin).get_data(as_text=True)
+    assert "Not enough face samples" in html
+    assert 'value="0781234567"' in html, "form values are kept after an error"
 
 
-def test_register_stores_raw_encoding(admin, db, monkeypatch):
-    enc = fake_encoding(7)
-    monkeypatch.setattr(app_module, "new_face_id", database.encode_face(enc))
+def test_register_stores_every_sample(admin, db):
+    samples = distinct(4)
+    start_enrollment(admin, *samples)
     assert register_form(admin).status_code == 302
-    row = db.execute("SELECT contact, face_encoding FROM people")[0]
-    assert row["contact"] == "0781234567"
-    assert list(database.decode_face(row["face_encoding"])) == list(enc)
+    person = db.execute("SELECT id, contact FROM people")[0]
+    assert person["contact"] == "0781234567"
+    stored = db.execute("SELECT encoding FROM face_encodings WHERE person_id = ? ORDER BY id", person["id"])
+    assert [list(database.decode_face(r["encoding"])) for r in stored] == [list(s) for s in samples]
+    # The new person is recognised straight away (cache invalidated).
+    assert app_module.gallery.match(samples[0]).person_id == person["id"]
 
 
-def test_register_rejects_known_face(admin, db, monkeypatch):
-    monkeypatch.setattr(app_module, "new_face_id", database.encode_face(fake_encoding(8)))
-    monkeypatch.setattr(app_module, "is_known", True)
-    assert "already registered" in register_form(admin).get_data(as_text=True)
+def test_register_rejects_known_face(admin, db):
+    enrollment = start_enrollment(admin)
+    for i, enc in enumerate(distinct(3)):
+        enrollment.offer(1, encoding=enc, existing=recognition.Match("known", 9, "Ana U.", 0.1), now=i)
+    assert "already registered as Ana U." in register_form(admin).get_data(as_text=True)
     assert not db.execute("SELECT id FROM people")
+
+
+def test_new_register_visit_starts_a_fresh_capture(admin):
+    enrollment = start_enrollment(admin, *distinct(3))
+    admin.get("/register")
+    assert enrollment.status()["samples"] == 0
+
+
+def test_register_status_json(admin):
+    start_enrollment(admin, *distinct(2))
+    status = admin.get("/register/status").get_json()
+    assert status["samples"] == 2 and status["ready"] is False and status["minimum"] == 3
+
+
+def test_register_status_requires_admin(client):
+    assert client.get("/register/status").status_code == 302
+
+
+# ---------------------------------------------------------------- kiosk
+
+def kiosk_for(client):
+    client.get("/attendance")
+    with client.session_transaction() as sess:
+        return app_module.kiosks.get(sess["attendance_token"])
+
+
+def test_kiosk_check_in_flow(client, db):
+    pid = add_person(db, "Elise", "Mucyo", "0781234567", fake_encoding(1))
+    kiosk = kiosk_for(client)
+    assert client.get("/attendance/status").get_json() == {"state": "idle"}
+    match = app_module.gallery.match(fake_encoding(1))
+    assert match.status == "known" and match.name == "Elise M."
+    for _ in range(recognition.CONFIRM_FRAMES):
+        kiosk.observe([match])
+    status = client.get("/attendance/status").get_json()
+    assert status["state"] == "confirmed" and status["name"] == "Elise M." and status["already"] is False
+    assert status["time"].endswith(("AM", "PM"))
+    assert len(db.execute("SELECT id FROM attendance WHERE person_id = ?", pid)) == 1
+
+    response = client.get("/attendance/done", follow_redirects=True)
+    assert "received, Elise M." in response.get_data(as_text=True)
+
+
+def test_done_without_check_in_is_not_confirmed(client):
+    kiosk_for(client)
+    html = client.get("/attendance/done", follow_redirects=True).get_data(as_text=True)
+    assert "couldn&#39;t confirm" in html or "couldn't confirm" in html
+
+
+def test_record_attendance_is_once_per_day(db):
+    pid = add_person(db, "A", "B", None, fake_encoding(1))
+    first_time, already = app_module.record_attendance(pid)
+    assert already is False
+    assert app_module.record_attendance(pid) == (first_time, True)
+    assert len(db.execute("SELECT id FROM attendance")) == 1
+
+
+def test_edit_and_remove_refresh_the_gallery(admin, db):
+    pid = add_person(db, "Old", "Name", "1", fake_encoding(3))
+    assert app_module.gallery.match(fake_encoding(3)).name == "Old N."
+    token = csrf_from(admin, f"/person/{pid}/edit")
+    admin.post(f"/person/{pid}/edit", data={"first_name": "New", "last_name": "Name", "contact": "1", "csrf_token": token})
+    assert app_module.gallery.match(fake_encoding(3)).name == "New N."
+    token = csrf_from(admin, "/remove")
+    admin.post("/remove", data={"person_id": pid, "csrf_token": token})
+    assert app_module.gallery.match(fake_encoding(3)).status == "unknown"
 
 
 # ---------------------------------------------------------------- template filter

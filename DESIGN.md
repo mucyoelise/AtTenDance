@@ -2,7 +2,7 @@
 
 ## Face encodings and SQLite
 
-The app stores a face encoding rather than retaining a registration photo. `face_recognition.face_encodings()` produces 128 numeric measurements for a detected face. `database.encode_face()` stores them in the `people.face_encoding` BLOB as 1024 bytes of raw little-endian float64 values, and `database.decode_face()` reads them back with `numpy.frombuffer`. Unlike the pickle format used by earlier versions, loading this data cannot execute code.
+The app stores face encodings rather than retaining registration photos. `face_recognition.face_encodings()` produces 128 numeric measurements for a detected face. Each person has 3 to 5 encodings in the `face_encodings` table; `database.encode_face()` stores each one in the `encoding` BLOB as 1024 bytes of raw little-endian float64 values, and `database.decode_face()` reads them back with `numpy.frombuffer`. Unlike the pickle format used by earlier versions, loading this data cannot execute code.
 
 Face encodings are biometric data and still need careful handling. Keep the database file private and back it up only where access is controlled.
 
@@ -10,13 +10,27 @@ Face encodings are biometric data and still need careful handling. Keep the data
 
 `schema.sql` defines the tables, and `PRAGMA user_version` records the schema version. `database.init_db()` creates a new database or upgrades an older one; it runs automatically the first time the app uses the database, and `flask --app app init-db` runs it on demand. An upgrade copies the file to `attendance.db.bak-<timestamp>`, then rebuilds the tables in one transaction, so a record that cannot be converted leaves the database unchanged.
 
-The version 1 upgrade converts pickled encodings to raw floats (through an unpickler that only accepts numpy array reconstruction), stores phone numbers as text, converts check-in times from `04:13 PM` to `16:13:00`, keeps the earliest check-in per person and day, and adds `ON DELETE CASCADE` from `attendance` to `people`. Times are stored in 24-hour form so `ORDER BY time` is chronological; the `clock_time` template filter and the CSV export show them as `04:13 PM`.
+The version 2 upgrade moves each person's single encoding from `people.face_encoding` into `face_encodings`. It rebuilds `people` instead of using `DROP COLUMN`, which SQLite rejects for table definitions containing comments. The version 1 upgrade converts pickled encodings to raw floats (through an unpickler that only accepts numpy array reconstruction), stores phone numbers as text, converts check-in times from `04:13 PM` to `16:13:00`, keeps the earliest check-in per person and day, and adds `ON DELETE CASCADE` from `attendance` to `people`. Times are stored in 24-hour form so `ORDER BY time` is chronological; the `clock_time` template filter and the CSV export show them as `04:13 PM`.
 
 ## Camera flow
 
-`/video_feed/attendance` and `/video_feed/register` each create a `VideoCamera` with a frame-processing callback. `VideoCamera.frames()` reads camera frames, passes each frame to that callback, encodes it as JPEG, and releases the camera when the stream ends. Attendance matching and registration matching are separate callbacks rather than process-wide camera mode flags.
+`/video_feed/attendance` and `/video_feed/register` each create a `VideoCamera` with a processor from `recognition.py`. `VideoCamera.frames()` streams every camera frame as JPEG. A `FrameAnalyzer` thread runs the processor on the newest frame whenever it is free; frames that arrive while it is busy are streamed without analysis, so slow recognition never stalls the video. The processor returns labelled boxes, which the stream draws on each frame until they are 1.5 seconds old.
 
-Registration accepts exactly one detected face per frame and rejects a face already in the database. Attendance compares a detected face against every registered encoding and picks the closest one, accepting it when the distance is at most `MATCH_TOLERANCE` (0.45). It writes one check-in per person per date, enforced by a `UNIQUE (person_id, date)` constraint.
+Detection runs on a half-size copy of the frame. Encodings are computed from the full-size frame at the detected location, which gives the encoder more detail than the quarter-size frames used before.
+
+`FaceGallery` keeps every registered encoding in memory as one numpy matrix. It reloads after registration, editing or removal, and at least every 60 seconds to pick up changes made by another process. A face is matched to the person with the closest encoding:
+
+- distance at most `MATCH_TOLERANCE` (0.45), and at least `AMBIGUITY_MARGIN` (0.04) closer than any other person: **known**;
+- distance at most `UNCERTAIN_TOLERANCE` (0.55), or two people too close to call: **uncertain** (never recorded);
+- otherwise **unknown**.
+
+All tunables are constants at the top of `recognition.py`.
+
+Each browser gets a random token in its session. `SessionRegistry` maps it to a `KioskState` (attendance) or an `Enrollment` (registration), and discards entries idle for an hour. These replace the earlier process-wide `new_face_id`/`is_known` globals, so two admins registering at once no longer overwrite each other.
+
+**Attendance.** `KioskState` counts consecutive analysed frames in which each person is known. At `CONFIRM_FRAMES` (3) it calls `record_attendance()`, which writes one check-in per person per date, enforced by a `UNIQUE (person_id, date)` constraint, and reports whether they had already checked in. The streak resets when the person leaves the frame, so staying in view records nothing new. The kiosk page polls `/attendance/status` and shows the result; Done reports the check-in made by this browser in the last 2 minutes, by name, and clears it.
+
+**Registration.** `Enrollment` accepts a sample only when exactly one face is visible and `quality_issue()` finds it large (at least 90 px tall), evenly lit and sharp (variance of the Laplacian). Samples are encoded with 3 jitter passes. A sample is kept only if it is at least 0.05 from every earlier sample and at least 0.5 seconds after the last one, so the person has to move a little between samples. If a sample is more than 0.5 from the first one, a different person has stepped in, and the capture starts over. Any sample that matches a registered person marks the capture as a duplicate. The register page polls `/register/status` for progress and prompts. Submitting needs at least 3 samples; the person and all samples are inserted in one transaction.
 
 ## Routes and access
 

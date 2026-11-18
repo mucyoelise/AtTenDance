@@ -1,4 +1,4 @@
--- AtTenDance schema, version 1 (tracked in PRAGMA user_version).
+-- AtTenDance schema, version 2 (tracked in PRAGMA user_version).
 -- Apply with `flask --app app init-db`. The app also applies it on startup.
 
 CREATE TABLE IF NOT EXISTS people (
@@ -6,10 +6,21 @@ CREATE TABLE IF NOT EXISTS people (
     first_name TEXT NOT NULL,
     last_name TEXT NOT NULL,
     -- Stored as text so leading zeros (e.g. 078...) are preserved.
-    contact TEXT,
-    -- 128 little-endian float64 values (1024 bytes), never pickle.
-    face_encoding BLOB NOT NULL
+    contact TEXT
 );
+
+-- Several encodings per person (captured from slightly different angles)
+-- make recognition more reliable than a single sample.
+CREATE TABLE IF NOT EXISTS face_encodings (
+    id INTEGER PRIMARY KEY,
+    person_id INTEGER NOT NULL REFERENCES people(id) ON DELETE CASCADE,
+    -- 128 little-endian float64 values (1024 bytes), never pickle.
+    encoding BLOB NOT NULL,
+    -- ISO timestamp of capture.
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS face_encodings_person ON face_encodings(person_id);
 
 CREATE TABLE IF NOT EXISTS attendance (
     id INTEGER PRIMARY KEY AUTOINCREMENT,

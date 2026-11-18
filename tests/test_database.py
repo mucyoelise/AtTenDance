@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 import database
-from conftest import fake_encoding
+from conftest import add_person, fake_encoding
 
 LEGACY_SCHEMA = """
 CREATE TABLE 'people' (
@@ -43,7 +43,8 @@ def test_fresh_database_is_created(tmp_path):
     assert conn.execute("PRAGMA user_version").fetchone()[0] == database.SCHEMA_VERSION
     columns = {row[1]: row[2] for row in conn.execute("PRAGMA table_info(people)")}
     assert columns["contact"] == "TEXT"
-    assert "face_encoding" in columns
+    assert "face_encoding" not in columns
+    assert {row[1] for row in conn.execute("PRAGMA table_info(face_encodings)")} >= {"person_id", "encoding"}
 
 
 def test_init_is_idempotent(tmp_path):
@@ -63,7 +64,8 @@ def test_legacy_database_is_migrated_with_backup(tmp_path):
 
     conn = sqlite3.connect(path)
     assert conn.execute("PRAGMA user_version").fetchone()[0] == database.SCHEMA_VERSION
-    contact, blob = conn.execute("SELECT contact, face_encoding FROM people WHERE id = 1").fetchone()
+    contact = conn.execute("SELECT contact FROM people WHERE id = 1").fetchone()[0]
+    blob = conn.execute("SELECT encoding FROM face_encodings WHERE person_id = 1").fetchone()[0]
     # The legacy NUMERIC column had already dropped the zero; the migration keeps
     # what is left as text so it can be corrected by editing the person.
     assert contact == "781234567"
@@ -129,8 +131,40 @@ def test_encoding_round_trip_and_validation():
 
 
 def test_deleting_person_cascades(db):
-    db.execute("INSERT INTO people (id, first_name, last_name, face_encoding) VALUES (1, 'A', 'B', ?)",
-               database.encode_face(fake_encoding(5)))
-    db.execute("INSERT INTO attendance (person_id, date, time) VALUES (1, '2026-01-01', '08:00:00')")
-    db.execute("DELETE FROM people WHERE id = 1")
+    pid = add_person(db, "A", "B", None, fake_encoding(5), fake_encoding(6))
+    db.execute("INSERT INTO attendance (person_id, date, time) VALUES (?, '2026-01-01', '08:00:00')", pid)
+    db.execute("DELETE FROM people WHERE id = ?", pid)
     assert db.execute("SELECT COUNT(*) AS n FROM attendance")[0]["n"] == 0
+    assert db.execute("SELECT COUNT(*) AS n FROM face_encodings")[0]["n"] == 0
+
+
+V1_DB = database._V1_SCHEMA
+
+
+def test_v1_database_moves_encodings_to_their_own_table(tmp_path):
+    path = str(tmp_path / "v1.db")
+    conn = sqlite3.connect(path)
+    conn.executescript(V1_DB)
+    enc = fake_encoding(9)
+    conn.execute("INSERT INTO people VALUES (7, 'Elise', 'Mucyo', '0781234567', ?)", (database.encode_face(enc),))
+    conn.execute("INSERT INTO attendance (person_id, date, time) VALUES (7, '2026-11-17', '08:01:00')")
+    conn.execute("PRAGMA user_version = 1")
+    conn.commit()
+    conn.close()
+
+    backup = database.init_db(path)
+
+    assert backup and os.path.exists(backup)
+    conn = sqlite3.connect(path)
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
+    assert "face_encoding" not in {r[1] for r in conn.execute("PRAGMA table_info(people)")}
+    rows = conn.execute("SELECT person_id, encoding FROM face_encodings").fetchall()
+    assert len(rows) == 1 and rows[0][0] == 7
+    np.testing.assert_array_equal(database.decode_face(rows[0][1]), enc)
+    assert conn.execute("SELECT contact FROM people").fetchone()[0] == "0781234567"
+    assert conn.execute("SELECT COUNT(*) FROM attendance").fetchone()[0] == 1
+    conn.execute("PRAGMA foreign_keys = ON")
+    assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+    conn.execute("DELETE FROM people WHERE id = 7")
+    assert conn.execute("SELECT COUNT(*) FROM attendance").fetchone()[0] == 0
+    assert conn.execute("SELECT COUNT(*) FROM face_encodings").fetchone()[0] == 0
