@@ -69,7 +69,8 @@ The tests use a temporary database and do not need a camera.
 - CSV exports include first name, last name, phone number, date, and time for the selected day.
 - Phone numbers come from the person's current profile, so editing a contact updates what is shown in attendance records and future exports.
 - A person can be edited, or removed together with their attendance history.
-- Registration requires explicit consent and a single face in view.
+- Registration requires explicit consent and a single face in view. The camera captures 3 to 5 face samples from slightly different angles, guided by prompts under the preview, and rejects samples that are too small, dark, bright or blurry. A face that is already registered cannot be registered again.
+- The attendance kiosk confirms a check-in automatically once the same person is recognized in 3 consecutive analyzed frames, then shows "Welcome, Elise M.! You are checked in at 08:15 AM." Faces that are only a near match are asked to hold still instead of being recorded.
 - A unique database constraint prevents multiple attendance records for one person on one day.
 - Forms are protected against cross-site request forgery, and admin login is locked for 15 minutes after 5 failed attempts from the same address.
 

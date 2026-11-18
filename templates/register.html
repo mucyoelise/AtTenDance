@@ -19,9 +19,20 @@
         </p>
       </div>
 
+      <div class="enroll-progress" aria-live="polite">
+        <div class="enroll-progress__bar" role="progressbar" aria-label="Face samples captured"
+             aria-valuemin="0" aria-valuemax="5" aria-valuenow="0">
+          <span id="enroll-fill" style="width: 0%"></span>
+        </div>
+        <p class="enroll-progress__text">
+          <strong id="enroll-count">0 of 5</strong> face samples
+          <span id="enroll-message" data-state="idle">Look at the camera</span>
+        </p>
+      </div>
+
       <div class="consent-box">
         <p class="consent-text">
-          With your consent, the app stores a face encoding for recognition. It does not save camera images.
+          With your consent, the app stores face encodings for recognition. It does not save camera images.
           An administrator can delete your profile and attendance history.
         </p>
         <label class="consent-check" for="consent">
@@ -35,27 +46,59 @@
       <div class="mb-3">
         <label class="form-label" for="l_name">Last name</label>
         <input class="form-control" id="l_name" name="l_name" type="text"
-               maxlength="80" autocomplete="off" autofocus required>
+               maxlength="80" autocomplete="off" autofocus required value="{{ form.l_name }}">
       </div>
 
       <div class="mb-3">
         <label class="form-label" for="f_name">First name</label>
         <input class="form-control" id="f_name" name="f_name" type="text"
-               maxlength="80" autocomplete="off" required>
+               maxlength="80" autocomplete="off" required value="{{ form.f_name }}">
       </div>
 
       <div class="mb-3">
         <label class="form-label" for="contact">Phone number</label>
         <input class="form-control" id="contact" name="contact" type="tel"
-               inputmode="numeric" pattern="[0-9]+" autocomplete="off" required>
+               inputmode="numeric" pattern="[0-9]+" autocomplete="off" required value="{{ form.contact }}">
         <div class="form-text">Digits only.</div>
       </div>
 
       <div class="form-actions">
-        <button class="btn" type="submit">Register</button>
+        <button class="btn" id="register-submit" type="submit">Register</button>
       </div>
+      <p class="form-text" id="register-hint"></p>
     </div>
 
   </div>
 </form>
+
+<script>
+(() => {
+  const fill = document.getElementById("enroll-fill");
+  const bar = fill.parentElement;
+  const count = document.getElementById("enroll-count");
+  const message = document.getElementById("enroll-message");
+  const submit = document.getElementById("register-submit");
+  const hint = document.getElementById("register-hint");
+  async function poll() {
+    try {
+      const response = await fetch("{{ url_for('register_status') }}", {cache: "no-store"});
+      if (response.ok) {
+        const s = await response.json();
+        fill.style.width = `${Math.min(100, 100 * s.samples / s.target)}%`;
+        bar.setAttribute("aria-valuemax", s.target);
+        bar.setAttribute("aria-valuenow", s.samples);
+        count.textContent = `${s.samples} of ${s.target}`;
+        message.textContent = s.message;
+        message.dataset.state = s.duplicate ? "error" : (s.ready ? "ready" : "idle");
+        submit.disabled = !s.ready;
+        hint.textContent = s.ready ? "" : (s.duplicate
+          ? "This face is already registered."
+          : `At least ${s.minimum} samples are needed before registering.`);
+      }
+    } catch (_) { /* retry below */ }
+    setTimeout(poll, 600);
+  }
+  poll();
+})();
+</script>
 {% endblock %}

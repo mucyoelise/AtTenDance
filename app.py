@@ -9,14 +9,16 @@ from datetime import date, datetime
 from functools import wraps
 
 import click
-from flask import (Flask, Response, flash, redirect, render_template, request,
-                   session, url_for)
+from flask import (Flask, Response, flash, jsonify, redirect, render_template,
+                   request, session, url_for)
 from flask_session import Session
 
 import cv2
-import face_recognition
 from database import encode_face, get_db, init_db
-from myfunctions import VideoCamera, known_people, who_is_this, apology, recognize
+from myfunctions import VideoCamera, apology
+from recognition import (ENROLL_MIN_SAMPLES, Enrollment, FaceGallery, KioskState,
+                         SessionRegistry, make_attendance_processor,
+                         make_registration_processor)
 
 
 app = Flask(__name__)
@@ -30,11 +32,38 @@ app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 app.config["SESSION_COOKIE_SECURE"] = os.environ.get("SESSION_COOKIE_SECURE", "").lower() in {"1", "true", "yes"}
 Session(app)
 
-# The single local camera has one active purpose at a time. These are consumed
-# by the registration camera callback; attendance processing receives a callback.
-new_face_id = None
-is_known = False
-attendance_confirmations = {}
+# Registered encodings, cached in memory and reloaded after people change.
+gallery = FaceGallery()
+# How long after a check-in the kiosk's Done button still confirms it.
+DONE_CONFIRMATION_SECONDS = 120
+
+
+def record_attendance(person_id):
+    """Store today's check-in once. Returns (stored HH:MM:SS, already_checked_in)."""
+    db = get_db()
+    now = datetime.now()
+    today = now.date().isoformat()
+    existing = db.execute("SELECT time FROM attendance WHERE person_id = ? AND date = ?", person_id, today)
+    if existing:
+        return existing[0]["time"], True
+    # The UNIQUE(person_id, date) constraint keeps concurrent kiosks idempotent.
+    db.execute("INSERT OR IGNORE INTO attendance (person_id, date, time) VALUES (?, ?, ?)",
+               person_id, today, now.strftime("%H:%M:%S"))
+    stored = db.execute("SELECT time FROM attendance WHERE person_id = ? AND date = ?", person_id, today)
+    return stored[0]["time"], False
+
+
+# Per-browser state, keyed by a random token kept in the Flask session.
+kiosks = SessionRegistry(lambda: KioskState(record_attendance))
+enrollments = SessionRegistry(Enrollment)
+
+
+def session_token(key):
+    token = session.get(key)
+    if not token:
+        token = secrets.token_urlsafe(24)
+        session[key] = token
+    return token
 
 # Failed admin logins per client address, to slow down password guessing.
 LOGIN_MAX_FAILURES = 5
@@ -196,6 +225,7 @@ def edit_person(person_id):
             flash("Enter the phone number using digits only.", "danger")
             return render_template("edit.html", person=person[0])
         get_db().execute("UPDATE people SET first_name = ?, last_name = ?, contact = ? WHERE id = ?", first, last, contact or None, person_id)
+        gallery.invalidate()
         flash("Person details updated.")
         return redirect(url_for("known"))
     return render_template("edit.html", person=person[0])
@@ -211,9 +241,11 @@ def remove():
             return apology("Choose a person to remove.")
         if not db.execute("SELECT id FROM people WHERE id = ?", person_id):
             return apology("We couldn't find that person.", 404)
-        # ON DELETE CASCADE also covers this; deleting explicitly keeps intent obvious.
+        # ON DELETE CASCADE also covers these; deleting explicitly keeps intent obvious.
         db.execute("DELETE FROM attendance WHERE person_id = ?", person_id)
+        db.execute("DELETE FROM face_encodings WHERE person_id = ?", person_id)
         db.execute("DELETE FROM people WHERE id = ?", person_id)
+        gallery.invalidate()
         flash("Person and attendance history removed.")
         return redirect(url_for("known"))
     return render_template("remove.html", people=db.execute("SELECT id, first_name, last_name FROM people ORDER BY last_name, first_name"))
@@ -222,62 +254,81 @@ def remove():
 @app.route("/register", methods=["GET", "POST"])
 @login_required
 def register():
-    global new_face_id, is_known
-    if request.method == "POST":
-        first = request.form.get("f_name", "").strip()
-        last = request.form.get("l_name", "").strip()
-        contact = request.form.get("contact", "").strip()
-        if not first or not last:
-            flash("First and last name are required.", "danger")
-            return render_template("register.html")
-        if not contact or not contact.isdigit():
-            flash("Enter a phone number using digits only.", "danger")
-            return render_template("register.html")
-        consent = request.form.get("consent")
-        if consent != "yes":
-            flash("Consent is required before registering face data.", "danger")
-            return render_template("register.html")
-        if not new_face_id:
-            flash("No face detected yet. Look at the camera and try again.", "danger")
-            return render_template("register.html")
-        if is_known:
-            is_known = False
-            flash("This face is already registered.", "danger")
-            return render_template("register.html")
-        get_db().execute("INSERT INTO people (first_name, last_name, contact, face_encoding) VALUES (?, ?, ?, ?)", first, last, contact, new_face_id)
-        new_face_id = None
-        flash("Registration completed.")
-        return redirect(url_for("known"))
-    new_face_id = None
-    is_known = False
-    return render_template("register.html")
+    if request.method == "GET":
+        # A fresh visit starts a fresh capture; re-rendering after a form error keeps the samples.
+        enrollments.get(session_token("enroll_token")).reset()
+        return render_template("register.html", form={})
+
+    form = {key: request.form.get(key, "").strip() for key in ("f_name", "l_name", "contact")}
+
+    def retry(message):
+        flash(message, "danger")
+        return render_template("register.html", form=form)
+
+    if not form["f_name"] or not form["l_name"]:
+        return retry("First and last name are required.")
+    if not form["contact"] or not form["contact"].isdigit():
+        return retry("Enter a phone number using digits only.")
+    if request.form.get("consent") != "yes":
+        return retry("Consent is required before registering face data.")
+    token = session.get("enroll_token")
+    enrollment = enrollments.get(token, create=False) if token else None
+    status = enrollment.status() if enrollment else None
+    if status and status["duplicate"]:
+        return retry(f"This face is already registered as {status['duplicate']}.")
+    if not status or status["samples"] < ENROLL_MIN_SAMPLES:
+        return retry(f"Not enough face samples yet. Follow the prompts under the camera until at least {ENROLL_MIN_SAMPLES} are captured.")
+
+    db = get_db()
+    captured_at = datetime.now().isoformat(timespec="seconds")
+    db.execute("BEGIN")
+    try:
+        person_id = db.execute("INSERT INTO people (first_name, last_name, contact) VALUES (?, ?, ?)",
+                               form["f_name"], form["l_name"], form["contact"])
+        for sample in enrollment.samples():
+            db.execute("INSERT INTO face_encodings (person_id, encoding, created_at) VALUES (?, ?, ?)",
+                       person_id, encode_face(sample), captured_at)
+        db.execute("COMMIT")
+    except Exception:
+        db.execute("ROLLBACK")
+        raise
+    gallery.invalidate()
+    enrollments.discard(token)
+    session.pop("enroll_token", None)
+    flash("Registration completed.")
+    return redirect(url_for("known"))
 
 
-def registration_frame(frame):
-    global new_face_id, is_known
-    scaled = cv2.resize(frame, (0, 0), fx=0.25, fy=0.25)
-    rgb = cv2.cvtColor(scaled, cv2.COLOR_BGR2RGB)
-    locations = face_recognition.face_locations(rgb)
-    encodings = face_recognition.face_encodings(rgb, locations)
-    # Register only a single unambiguous face.
-    new_face_id = encode_face(encodings[0]) if len(encodings) == 1 else None
-    is_known = False
-    if len(encodings) == 1:
-        ids, names, faces = known_people()
-        is_known, _, _ = who_is_this(ids, names, faces, encodings[0])
+@app.route("/register/status")
+@login_required
+def register_status():
+    enrollment = enrollments.get(session_token("enroll_token"))
+    return jsonify(enrollment.status())
 
 
 @app.route("/attendance")
 def attendance():
+    session_token("attendance_token")
     return render_template("attendance.html")
+
+
+@app.route("/attendance/status")
+def attendance_status():
+    status = kiosks.get(session_token("attendance_token")).status()
+    if "time" in status:
+        status["time"] = clock_time(status["time"])
+    return jsonify(status)
 
 
 @app.route("/attendance/done")
 def attendance_done():
     token = session.pop("attendance_token", None)
-    recognized_at = attendance_confirmations.pop(token, None) if token else None
-    if recognized_at and recognized_at.date() == date.today():
-        flash("Your attendance has been received. Thank you!", "success")
+    kiosk = kiosks.get(token, create=False) if token else None
+    confirmation = kiosk.recent_confirmation(DONE_CONFIRMATION_SECONDS) if kiosk else None
+    if kiosk:
+        kiosks.discard(token)
+    if confirmation:
+        flash(f"Your attendance has been received, {confirmation.name}. Thank you!", "success")
     else:
         flash("We couldn't confirm your attendance. Please try again and wait until your name appears.", "warning")
     return redirect(url_for("index"))
@@ -289,25 +340,11 @@ def video_feed(mode):
         return apology("Unknown camera mode.", 404)
     if mode == "register" and not session.get("admin"):
         return redirect(url_for("login", next=request.path))
+    if mode == "attendance":
+        processor = make_attendance_processor(gallery, kiosks.get(session_token("attendance_token")))
+    else:
+        processor = make_registration_processor(gallery, enrollments.get(session_token("enroll_token")))
     try:
-        if mode == "attendance":
-            token = session.get("attendance_token")
-            if not token:
-                token = secrets.token_urlsafe(24)
-                session["attendance_token"] = token
-
-            def process_attendance(frame):
-                if recognize(frame):
-                    attendance_confirmations[token] = datetime.now()
-
-            # Expire abandoned confirmations so the in-memory map stays small.
-            cutoff = datetime.now().timestamp() - 3600
-            for key, value in list(attendance_confirmations.items()):
-                if value.timestamp() < cutoff:
-                    attendance_confirmations.pop(key, None)
-            processor = process_attendance
-        else:
-            processor = registration_frame
         camera = VideoCamera(processor)
         if not camera.video.isOpened():
             camera.close()
